@@ -204,7 +204,7 @@ export class MountManager {
     if (!this.validateAlias(m.alias)) {
       return { ok: false, error: 'alias 只能包含字母、数字、_、-，且不能使用保留字' }
     }
-    if (this.mounts.has(m.alias)) {
+    if (this.isAliasTaken(m.alias)) {
       return { ok: false, error: `alias 已存在: ${m.alias}` }
     }
     const v = this.validatePath(m.path)

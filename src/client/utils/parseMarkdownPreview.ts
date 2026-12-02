@@ -48,6 +48,7 @@ import powershell from 'highlight.js/lib/languages/powershell'
 import plaintext from 'highlight.js/lib/languages/plaintext'
 import { assetUrl } from './fsApi.js'
 import { extractFrontmatter, renderFrontmatterHtml } from './frontmatter.js'
+import { isSafeHref, sanitizeMarkdownHtml } from './sanitizeHtml.js'
 
 hljs.registerLanguage('javascript', javascript)
 hljs.registerLanguage('js', javascript)
@@ -150,6 +151,14 @@ function escapeAttr(code: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
 }
 
 const headingCount: Record<string, number> = {}
@@ -175,7 +184,7 @@ function buildRenderer(currentFilePath?: string): { renderer: Partial<Renderer>;
   const renderer: Partial<Renderer> = {
     code(code: string, lang?: string) {
       if (lang === 'mermaid') {
-        return `<div class="mermaid">${code}</div>`
+        return `<div class="mermaid">${escapeHtml(code)}</div>`
       }
       const language = resolveHljsLang(lang)
       const highlighted = hljs.highlight(code, { language }).value
@@ -189,24 +198,28 @@ function buildRenderer(currentFilePath?: string): { renderer: Partial<Renderer>;
         .replace(/^-+|-+$/g, '') || 'h'
       headingCount[slug] = headingCount[slug] === undefined ? 0 : headingCount[slug] + 1
       const id = headingCount[slug] ? `${slug}-${headingCount[slug]}` : slug
-      return `<h${level} id="${id}">${text}</h${level}>`
+      return `<h${level} id="${escapeAttr(id)}">${text}</h${level}>`
     },
     image(href: string, title: string | null, text: string) {
       const resolvedPath = href.startsWith('.')
         ? resolveRelativePath(currentFilePath || '', href)
         : null
-      const src = resolvedPath !== null ? assetUrl(resolvedPath) : href
-      const titleAttr = title ? ` title="${title}"` : ''
+      const rawSrc = resolvedPath !== null ? assetUrl(resolvedPath) : href
+      const src = isSafeHref(rawSrc, true) ? escapeAttr(rawSrc) : ''
+      const titleAttr = title ? ` title="${escapeAttr(title)}"` : ''
       const assetPathAttr = resolvedPath !== null ? ` data-asset-path="${escapeAttr(resolvedPath)}"` : ''
-      return `<img src="${src}" alt="${text}"${titleAttr}${assetPathAttr} />`
+      return `<img src="${src}" alt="${escapeAttr(text)}"${titleAttr}${assetPathAttr} />`
     },
     link(href: string, title: string | null, text: string) {
+      const titleAttr = title ? ` title="${escapeAttr(title)}"` : ''
       if (currentFilePath && (href.endsWith('.md') || href.match(/\.md[?#]/))) {
         const resolvedPath = resolveRelativePath(currentFilePath, href)
-        return `<a href="#" onclick="window.dispatchEvent(new CustomEvent('navigate-file', {detail: {path: '${resolvedPath}'}})); return false;">${text}</a>`
+        return `<a href="#" data-md-nav="${escapeAttr(resolvedPath)}"${titleAttr}>${text}</a>`
       }
-      const titleAttr = title ? ` title="${title}"` : ''
-      return `<a href="${href}"${titleAttr}>${text}</a>`
+      if (!isSafeHref(href, false)) {
+        return `<a${titleAttr}>${text}</a>`
+      }
+      return `<a href="${escapeAttr(href)}"${titleAttr}>${text}</a>`
     },
     listitem(text: string, task: boolean, checked: boolean) {
       if (!task) {
@@ -235,5 +248,5 @@ export function parseMarkdownPreview(markdown: string, filePath?: string): strin
   const body = fm ? fm.body : markdown
   const { renderer } = buildRenderer(filePath)
   const instance = new Marked({ renderer, gfm: true, breaks: true })
-  return fmHtml + (instance.parse(body) as string)
+  return sanitizeMarkdownHtml(fmHtml + (instance.parse(body) as string))
 }

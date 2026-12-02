@@ -1,5 +1,5 @@
 import { useEffect, useRef, useCallback } from 'preact/hooks'
-import type { FunctionalComponent, Ref } from 'preact'
+import type { FunctionalComponent, JSX, Ref } from 'preact'
 import { forwardRef, useImperativeHandle } from 'preact/compat'
 import { EditorView, keymap } from '@codemirror/view'
 import { EditorState } from '@codemirror/state'

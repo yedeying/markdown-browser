@@ -4,10 +4,17 @@ import { readFileSync, writeFileSync, realpathSync, statSync } from 'fs'
 import { join, extname, basename, dirname } from 'path'
 import { createWatcher } from '../watcher.js'
 import type { AuthConfig } from '../../types.js'
-import { createAuthMiddleware, createAuthRoutes } from '../auth.js'
+import { createAuthMiddleware, createAuthRoutes, sameOriginWriteGuard } from '../auth.js'
 import { hasReservedSegment } from '../reserved-files.js'
-import { decodeTextBuffer } from '../decodeText.js'
+import { decodeTextBuffer, MAX_TEXT_PREVIEW_BYTES } from '../decodeText.js'
+import { createRangeFileResponse } from '../http-range.js'
 import { renderDirIndexHtml } from '../runtime-html.js'
+import {
+  PathForbiddenError,
+  PathNotFoundError,
+  resolveExistingInside,
+  safeDecodeURIComponent,
+} from '../path-safety.js'
 import {
   transformImage,
   pickOutputFormat,
@@ -35,7 +42,7 @@ export function createSingleRouter(filePath: string, distPath: string, authConfi
     c.header('Access-Control-Allow-Headers', 'Content-Type')
   })
 
-  app.options('*', (c) => c.text('', 204))
+  app.options('*', (c) => c.body(null, 204))
 
   // 认证路由 + 中间件（在业务路由之前）
   if (authConfig) {
@@ -43,12 +50,17 @@ export function createSingleRouter(filePath: string, distPath: string, authConfi
     app.use('*', createAuthMiddleware(authConfig))
   }
 
+  app.use('/api/*', sameOriginWriteGuard)
+
   // GET /api/content - 读取文件内容
   app.get('/api/content', (c) => {
     try {
+      const stat = statSync(filePath)
+      if (stat.size > MAX_TEXT_PREVIEW_BYTES) {
+        return c.json({ error: 'File too large for text preview' }, 413)
+      }
       const buf = readFileSync(filePath)
       const content = decodeTextBuffer(buf)
-      const stat = statSync(filePath)
       c.header('X-File-Name', encodeURIComponent(basename(filePath)))
       c.header('X-File-Mtime', String(stat.mtimeMs))
       return c.text(content)
@@ -87,27 +99,27 @@ export function createSingleRouter(filePath: string, distPath: string, authConfi
   // GET /api/asset/* - 提供文件所在目录的相对资源
   app.get('/api/asset/*', async (c) => {
     const relPath = c.req.path.replace('/api/asset/', '')
+    const decoded = safeDecodeURIComponent(relPath)
+    if (decoded === null) {
+      return c.json({ error: 'Bad Request' }, 400)
+    }
     const fileDir = dirname(filePath)
-    const assetPath = join(fileDir, decodeURIComponent(relPath))
 
     // 单文件模式不读启动配置，但相邻的托管文件仍会泄漏挂载点路径和分享令牌
-    if (hasReservedSegment(decodeURIComponent(relPath))) {
+    if (hasReservedSegment(decoded)) {
       return c.json({ error: 'Not found' }, 404)
     }
 
     try {
-      const realBase = realpathSync(fileDir)
       let realAsset: string
       try {
-        realAsset = realpathSync(assetPath)
-      } catch {
-        return c.json({ error: 'Not found' }, 404)
+        realAsset = resolveExistingInside(fileDir, decoded, { allowSelf: false })
+      } catch (e) {
+        if (e instanceof PathForbiddenError) return c.json({ error: 'Forbidden' }, 403)
+        if (e instanceof PathNotFoundError) return c.json({ error: 'Not found' }, 404)
+        throw e
       }
-      if (!realAsset.startsWith(realBase)) {
-        return c.json({ error: 'Forbidden' }, 403)
-      }
-      const content = readFileSync(assetPath)
-      const ext = extname(assetPath).toLowerCase()
+      const ext = extname(realAsset).toLowerCase()
       const mimeTypes: Record<string, string> = {
         '.png': 'image/png',
         '.jpg': 'image/jpeg',
@@ -125,6 +137,12 @@ export function createSingleRouter(filePath: string, distPath: string, authConfi
         '.avi': 'video/x-msvideo',
       }
 
+      if (ext === '.mp4' || ext === '.webm' || ext === '.ogg' || ext === '.mov' || ext === '.avi') {
+        return createRangeFileResponse(realAsset, mimeTypes[ext] || 'application/octet-stream', c.req.header('range'))
+      }
+
+      const content = readFileSync(realAsset)
+
       // 仅当 URL 显式带 ?w= / ?fmt=，或浏览器无法直显（HEIC/HEIF）时才转码
       if (isTranscodableImage(ext) && !NON_TRANSCODABLE_IMAGE_EXTS.has(ext)) {
         const explicitFmt = normalizeFmtParam(c.req.query('fmt'))
@@ -132,7 +150,7 @@ export function createSingleRouter(filePath: string, distPath: string, authConfi
         if (shouldTransformAsset(ext, explicitFmt, explicitW)) {
           const fmt = explicitFmt ?? fmtForExt(ext, pickOutputFormat(c.req.header('accept')))
           const maxWidth = transformMaxWidth(ext, explicitW)
-          const stat = statSync(assetPath)
+          const stat = statSync(realAsset)
           try {
             const result = await transformImage({
               data: content,
@@ -146,8 +164,9 @@ export function createSingleRouter(filePath: string, distPath: string, authConfi
               c.header('Content-Type', result.contentType)
               c.header('Cache-Control', 'public, max-age=86400, immutable')
               c.header('Vary', 'Accept')
+              c.header('X-Content-Type-Options', 'nosniff')
               c.header('X-Vmd-Image-Transform', `${result.info.width}x${result.info.height} ${fmt}`)
-              return c.body(result.data)
+              return c.body(new Uint8Array(result.data.buffer as ArrayBuffer, result.data.byteOffset, result.data.byteLength))
             }
             if (mustTranscodeForBrowser(ext)) {
               return c.json({ error: 'Unable to transcode image for display' }, 415)
@@ -166,6 +185,10 @@ export function createSingleRouter(filePath: string, distPath: string, authConfi
 
       c.header('Content-Type', mimeTypes[ext] || 'application/octet-stream')
       c.header('Cache-Control', 'public, max-age=3600')
+      c.header('X-Content-Type-Options', 'nosniff')
+      if (ext === '.svg' || ext === '.html' || ext === '.htm' || ext === '.xml' || ext === '.xhtml' || ext === '.js' || ext === '.mjs') {
+        c.header('Content-Security-Policy', "default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; sandbox")
+      }
       return c.body(content)
     } catch {
       return c.json({ error: 'Failed to read asset' }, 500)
@@ -182,15 +205,18 @@ export function createSingleRouter(filePath: string, distPath: string, authConfi
       const writer = (data: string) => s.write(data)
       watcher.addClient(writer)
       await s.write(`data: {"type":"ping"}\n\n`)
-      const heartbeat = setInterval(() => {
-        void s.write(': keepalive\n\n').catch(() => {})
-      }, 25000)
       await new Promise<void>((resolve) => {
-        s.onAbort(() => {
-          clearInterval(heartbeat)
+        let done = false
+        let unsubClose: (() => void) | undefined
+        const finish = () => {
+          if (done) return
+          done = true
+          unsubClose?.()
           watcher.removeClient(writer)
           resolve()
-        })
+        }
+        unsubClose = watcher.onClose?.(finish)
+        s.onAbort(finish)
       })
     })
   })
@@ -216,7 +242,8 @@ export function createSingleRouter(filePath: string, distPath: string, authConfi
         c.header('Cache-Control', 'no-store')
         return c.body(html)
       }
-      const content = readFileSync(staticFile)
+      const safeStatic = resolveExistingInside(distPath, path.replace(/^\/+/, ''), { allowSelf: false })
+      const content = readFileSync(safeStatic)
       c.header('Content-Type', mimeTypes[ext] || 'application/octet-stream')
       return c.body(content)
     } catch {

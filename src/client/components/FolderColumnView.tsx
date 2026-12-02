@@ -10,6 +10,7 @@ import { sortNodes } from '../utils/sortNodes.js'
 import type { SortField, SortOrder } from '../utils/prefs.js'
 import { getNodeIconName } from '../utils/nodeIcon.js'
 import Icon from './ui/Icon.js'
+import { SafePluginSlot } from './ui/ErrorBoundary.js'
 import { pluginRegistry, usePluginsVersion } from '../plugins/registry.js'
 import { registerBuiltinPlugins } from '../plugins/builtin/index.js'
 import {
@@ -130,7 +131,7 @@ interface ColumnFolderPaneProps {
   isActiveCol: boolean
   onRowClick: (node: FileNode, colIndex: number) => void
   onContextMenu: (node: FileNode, e: MouseEvent) => void
-  makeLongPress: (node: FileNode) => Record<string, unknown>
+  makeLongPress: (node: FileNode) => object
 }
 
 /** 列内图片预览：换图时先藏旧帧，解码完成后再显示，避免 A→B 时仍显示 A */
@@ -312,27 +313,38 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   const resolveFolder = (folder: FileNode): FileNode =>
     findNodeByPath(treeRef.current, folder.path) ?? folder
 
-  // 加载预览内容（世代号：切换文件后丢弃过期响应）
+  // 加载预览内容（世代号 + AbortController：快速切换文件时立即中止旧网络请求）
   const previewGenRef = useRef(0)
+  const previewAbortRef = useRef<AbortController | null>(null)
   const loadPreview = async (node: FileNode) => {
     const gen = ++previewGenRef.current
+    previewAbortRef.current?.abort()
+    previewAbortRef.current = null
     const ft = getFileType(node.name)
-    // 图片/视频/PDF 不需要 fetch 文本内容
-    if (ft === 'image' || ft === 'video' || ft === 'pdf' || ft === 'unsupported') {
+    // 图片/视频/PDF/外部二进制插件（requiresContent === false）不需要 fetch 文本内容
+    if (
+      ft === 'image' ||
+      ft === 'video' ||
+      ft === 'pdf' ||
+      ft === 'unsupported' ||
+      !pluginRegistry.requiresContentForPath(node.path)
+    ) {
       if (gen !== previewGenRef.current) return
       setPreview({ node, content: null, loading: false, error: null })
       return
     }
+    const ctrl = new AbortController()
+    previewAbortRef.current = ctrl
     setPreview({ node, content: null, loading: true, error: null })
     try {
-      const res = await apiFetch(`/api/file/${encodeURI(node.path)}`)
-      if (gen !== previewGenRef.current) return
+      const res = await apiFetch(`/api/file/${encodeURI(node.path)}`, { signal: ctrl.signal })
+      if (gen !== previewGenRef.current || ctrl.signal.aborted) return
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const text = await res.text()
-      if (gen !== previewGenRef.current) return
+      if (gen !== previewGenRef.current || ctrl.signal.aborted) return
       setPreview({ node, content: text, loading: false, error: null })
     } catch (e) {
-      if (gen !== previewGenRef.current) return
+      if (gen !== previewGenRef.current || ctrl.signal.aborted) return
       setPreview({ node, content: null, loading: false, error: String(e) })
     }
   }
@@ -366,7 +378,8 @@ const FolderColumnView: FunctionalComponent<Props> = ({
     }
     setNavFocus('folder')
     requestAnimationFrame(() => {
-      scrollNavTarget(document.querySelector(`[data-path="${CSS.escape(first.path)}"]`))
+      const scope = wrapRef.current ?? document
+      scrollNavTarget(scope.querySelector(`[data-path="${CSS.escape(first.path)}"]`))
     })
   }
 
@@ -508,7 +521,8 @@ const FolderColumnView: FunctionalComponent<Props> = ({
 
     if (first) {
       requestAnimationFrame(() => {
-        scrollNavTarget(document.querySelector(`[data-path="${CSS.escape(first.path)}"]`))
+        const scope = wrapRef.current ?? document
+        scrollNavTarget(scope.querySelector(`[data-path="${CSS.escape(first.path)}"]`))
       })
     }
   }
@@ -604,7 +618,8 @@ const FolderColumnView: FunctionalComponent<Props> = ({
         const next = colChildren[nextIdx]
         handleRowClick(next, activeCol)
         requestAnimationFrame(() => {
-          scrollNavTarget(document.querySelector(`[data-path="${CSS.escape(next.path)}"]`))
+          const scope = wrapRef.current ?? document
+          scrollNavTarget(scope.querySelector(`[data-path="${CSS.escape(next.path)}"]`))
         })
         return
       }
@@ -719,19 +734,29 @@ const FolderColumnView: FunctionalComponent<Props> = ({
       )
     }
 
-    if (ft === 'image') {
+    // 若外部/高优先级插件接管了列预览，则优先交给插件并用 ErrorBoundary 隔离；默认图片走内置 ColPreviewImage
+    const hasCustomColumnPreview =
+      resolvedPreview?.plugin.renderColumnPreview &&
+      (p.content !== null || resolvedPreview.plugin.requiresContent === false)
+
+    if (ft === 'image' && (!hasCustomColumnPreview || resolvedPreview!.plugin.id === 'builtin.image')) {
       return <ColPreviewImage key={p.node.path} path={p.node.path} name={p.node.name} />
     }
 
-    if (resolvedPreview?.plugin.renderColumnPreview && (p.content !== null || resolvedPreview.plugin.requiresContent === false)) {
+    if (hasCustomColumnPreview && resolvedPreview) {
+      const renderCol = resolvedPreview.plugin.renderColumnPreview!
       return (
         <div class="col-preview-plugin">
-          {resolvedPreview.plugin.renderColumnPreview({
-            node: p.node,
-            content: p.content ?? '',
-            parsed: resolvedPreview.parsed,
-            onOpenFile: onFileSelect,
-          })}
+          <SafePluginSlot
+            resetKey={`${resolvedPreview.plugin.id}:col:${p.node.path}`}
+            label={resolvedPreview.plugin.name}
+            render={() => renderCol({
+              node: p.node,
+              content: p.content ?? '',
+              parsed: resolvedPreview.parsed,
+              onOpenFile: onFileSelect,
+            })}
+          />
         </div>
       )
     }

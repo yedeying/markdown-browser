@@ -7,6 +7,8 @@ import { loadExternalPlugins } from './plugins/loader.js'
 import './styles/index.css'
 import './styles/markdown.css'
 import './styles/print.css'
+import hljsLightUrl from 'highlight.js/styles/github.min.css?url'
+import hljsDarkUrl from 'highlight.js/styles/github-dark.min.css?url'
 
 /** 打印预览时给 html 挂 data-print，配合 print.css 强制正文黑色标题 */
 function syncPrintAttr() {
@@ -26,9 +28,7 @@ function loadHljsTheme(theme: 'dark' | 'light') {
     link.rel = 'stylesheet'
     document.head.appendChild(link)
   }
-  link.href = theme === 'dark'
-    ? 'https://unpkg.com/@highlightjs/cdn-assets@11.10.0/styles/github-dark.min.css'
-    : 'https://unpkg.com/@highlightjs/cdn-assets@11.10.0/styles/github.min.css'
+  link.href = theme === 'dark' ? hljsDarkUrl : hljsLightUrl
 }
 
 const colorScheme = window.matchMedia('(prefers-color-scheme: dark)')

@@ -1,50 +1,47 @@
 import sharp from 'sharp'
 
 /**
- * 图片转码：把本地 PNG/JPG/WebP 按客户端能力输出为 AVIF/WebP/JPEG，
- * 并按需缩放。目标：
- *  1. 传输体积大幅下降（AVIF/WebP 比 PNG 小一个数量级）→ 网络快
- *  2. 解码快（AVIF/WebP 更省 CPU，且缩放后像素少）→ 首屏快
+ * 图片转码：把本地 PNG/JPG/WebP/HEIC 按客户端能力输出为 AVIF/WebP/JPEG，
+ * 并按需缩放。
  *
- * 设计约束：
- *  - 所有决定都必须由 URL 唯一确定（?fmt=&w= 等显式参数进 URL），
- *    不能只靠 Accept 协商决定缓存内容，否则免费版 Cloudflare 没有
- *    Vary 支持会把不同客户端的变体互相污染。做法：Accept 只决定
- *    默认格式，显式 ?fmt= 可覆盖；缩放只认 ?w=。
- *  - GIF（动图）与 SVG（矢量/脚本）直通不转码。
- *  - 小图不放大（fit: inside）。
+ * 内存与可靠性防护：
+ *  - 并发上限 TRANSFORM_MAX_CONCURRENCY = 6，排队队列上限 MAX_QUEUE_LENGTH = 64
+ *  - singleflight 去重：同一缓存键并发冷请求共享同一次转码
+ *  - LRU 缓存同时受条数（96）与总字节数（128MB）双上限约束
+ *  - 像素炸弹上限 MAX_INPUT_PIXELS = 80MP；HEIC 解码采用零拷贝 Buffer 视图
+ *  - 自动 EXIF `.rotate()` 与 `toBuffer({ resolveWithObject: true })` 单次解析
  */
 
-/** 可输出的目标格式 */
 export type OutputFormat = 'avif' | 'webp' | 'jpeg'
-
-/** 由 Accept 解析出的格式项 */
 export interface AcceptEntry { type: string; q: number }
 
 export const JPEG_MIME = 'image/jpeg'
 export const WEBP_MIME = 'image/webp'
 export const AVIF_MIME = 'image/avif'
 
-/** 请求头 Accept 里浏览器常见的图片格式（带通配） */
-const IMAGE_TYPES = new Set(['image/avif', 'image/webp', 'image/jpeg', 'image/png', 'image/*', '*/*'])
-
-/** 允许显式指定的输出格式（?fmt=） */
 export const ALLOWED_FMT = new Set(['avif', 'webp', 'jpeg', 'png'])
 
-/** 服务端在「仅指定 fmt、未指定 w」或必须转码格式（HEIC）时的缩放上限 */
+/** 服务端在「仅指定 fmt、未指定 w」时的缩放上限 */
 export const DEFAULT_MAX_WIDTH = 1600
 
-/** LRU 缓存大小：命中内存内的转码结果，避免重复解码风暴 */
+/** LRU 缓存双上限：条数 + 总字节数（128MB） */
 const MAX_CACHE_ENTRIES = 96
+const MAX_CACHE_BYTES = 128 * 1024 * 1024
 
-/** 并发转码上限：超过即排队，防止一次打开几百张图把 CPU/内存打爆 */
+/** 并发转码与排队队列硬上限 */
 export const TRANSFORM_MAX_CONCURRENCY = 6
+const MAX_QUEUE_LENGTH = 64
+
+/** 单图最大像素数（8000 万像素），防御像素炸弹 OOM */
+const MAX_INPUT_PIXELS = 80_000_000
+
+/** 宽度量化步长，降低任意 ?w=1..4096 穿透缓存与 CPU DoS 风险 */
+const WIDTH_BUCKETS = [160, 240, 320, 400, 480, 600, 640, 800, 960, 1200, 1600, 2048, 3072, 4096]
 
 // ---------------------------------------------------------------------------
 // 解析
 // ---------------------------------------------------------------------------
 
-/** 解析 Accept 头为 [{type, q}]，q 缺失按 1，按 q 降序；q=0 表示明确不要 */
 export function parseAccept(header: string | undefined): AcceptEntry[] {
   if (!header) return []
   const entries: AcceptEntry[] = []
@@ -65,25 +62,17 @@ export function parseAccept(header: string | undefined): AcceptEntry[] {
   return entries.sort((a, b) => b.q - a.q)
 }
 
-/**
- * 根据 Accept 选择默认输出格式：avif > webp > jpeg。
- * 仅当该类型被显式接受（q>0）且客户端声明支持时才选中。
- */
 export function pickOutputFormat(acceptHeader: string | undefined): OutputFormat {
   const parsed = parseAccept(acceptHeader)
   const wanted = parsed.filter(e => e.q > 0)
-  // 按声明顺序偏好 avif > webp > jpeg；通配符 (*/*, image/*) 表示“任意都行”
   const accepts = (t: string) => wanted.some(e => e.type === t)
   const acceptsAny = accepts('*/*') || accepts('image/*')
   if (accepts('image/avif')) return 'avif'
   if (accepts('image/webp')) return 'webp'
-  // 明确只要 jpeg（或既无 avif/webp 也无通配）→ jpeg
   if (accepts('image/jpeg') || !acceptsAny) return 'jpeg'
-  // 有通配且没点名 avif/webp：现代客户端都在前面点名了；保守给 webp
   return 'webp'
 }
 
-/** 显式 ?fmt= 参数（宽松校验，非法回落默认格式） */
 export function normalizeFmtParam(raw: string | undefined): OutputFormat | null {
   if (!raw) return null
   const v = raw.toLowerCase()
@@ -93,15 +82,18 @@ export function normalizeFmtParam(raw: string | undefined): OutputFormat | null 
   return null
 }
 
-/** 缩放宽度参数：0 / 非法 → 不缩放；上限防御（像素放大毫无意义） */
+/** 缩放宽度参数：0 / 非法 → 不缩放；向上吸附到标准档位防止任意宽度穿透缓存 */
 export function normalizeWidthParam(raw: string | undefined): number {
   if (!raw) return 0
   const v = Math.round(Number(raw))
   if (!Number.isFinite(v) || v <= 0) return 0
-  return Math.min(v, 4096)
+  const clamped = Math.min(v, 4096)
+  for (const b of WIDTH_BUCKETS) {
+    if (clamped <= b) return b
+  }
+  return 4096
 }
 
-/** 按源文件扩展名决定是否能/是否应转码 */
 export function isTranscodable(ext: string): boolean {
   const e = ext.toLowerCase()
   return (
@@ -110,17 +102,11 @@ export function isTranscodable(ext: string): boolean {
   )
 }
 
-/** 浏览器无法可靠显示，展示路径必须转码（即使无 ?w= / ?fmt=） */
 export function mustTranscodeForBrowser(ext: string): boolean {
   const e = ext.toLowerCase()
   return e === '.heic' || e === '.heif'
 }
 
-/**
- * 可选缩放/换格式（?w= / ?fmt=）是否启用。
- * Docker/NAS 默认关：libvips 转码会把弱机打成 502。
- * VMD_IMAGE_TRANSFORM=1/0 可覆盖。HEIC/HEIF 不受此开关影响。
- */
 export function optionalImageTransformEnabled(): boolean {
   const raw = process.env.VMD_IMAGE_TRANSFORM?.trim().toLowerCase()
   if (raw === '0' || raw === 'false' || raw === 'off') return false
@@ -128,14 +114,12 @@ export function optionalImageTransformEnabled(): boolean {
   return process.env.DOCKER_CONTAINER !== 'true' && !process.env.KUBERNETES_SERVICE_HOST
 }
 
-/** 未指定 ?w= 时：HEIC 保持全尺寸，其余可选转码仍有默认上限 */
 export function transformMaxWidth(ext: string, explicitW: number): number {
   if (explicitW > 0) return explicitW
   if (mustTranscodeForBrowser(ext)) return 0
   return DEFAULT_MAX_WIDTH
 }
 
-/** 这条 asset 请求要不要进 sharp：HEIC 必转，其余看可选开关 + 查询参数 */
 export function shouldTransformAsset(
   ext: string,
   explicitFmt: OutputFormat | null,
@@ -146,11 +130,9 @@ export function shouldTransformAsset(
   return explicitFmt !== null || explicitW > 0
 }
 
-/** 按源扩展名 + 目标格式确定编码（.jpg 只降级 jpeg，不做 avif/webp） */
 export function fmtForExt(ext: string, requested: OutputFormat): OutputFormat {
   const e = ext.toLowerCase()
   if (e === '.jpg' || e === '.jpeg') {
-    // 源是 JPEG，只有显式要 avif/webp 才转，否则保持 jpeg（无损有损再转只是浪费）
     return requested === 'avif' || requested === 'webp' ? requested : 'jpeg'
   }
   return requested
@@ -163,20 +145,15 @@ export function fmtForExt(ext: string, requested: OutputFormat): OutputFormat {
 interface TransformOptions {
   data: Buffer
   ext: string
-  /** 目标格式（已按 fmtForExt 归一） */
   fmt: OutputFormat
-  /** 缩放上限，0 = 不缩放 */
   maxWidth?: number
-  /** 源文件 mtime，用于缓存键失效 */
   mtimeMs?: number
-  /** 客户端断开 / 取消时跳过排队与转码 */
   signal?: AbortSignal
 }
 
 export interface TransformResult {
   data: Buffer
   contentType: string
-  /** 是否直通原字节（GIF/SVG/不可识别） */
   passthrough: boolean
   info: { width: number; height: number; format: string }
 }
@@ -184,29 +161,50 @@ export interface TransformResult {
 const mimeFor = (fmt: OutputFormat): string =>
   fmt === 'avif' ? AVIF_MIME : fmt === 'webp' ? WEBP_MIME : JPEG_MIME
 
-/** 简单的 LRU：Map 插入序即访问序 */
-class LRU {
-  private map = new Map<string, Buffer>()
-  constructor(private max: number) {}
-  get(key: string): Buffer | undefined {
+interface CachedImage {
+  data: Buffer
+  width: number
+  height: number
+}
+
+/** 带总字节数与条目数双上限的 LRU */
+class ByteBoundedLRU {
+  private map = new Map<string, CachedImage>()
+  private totalBytes = 0
+
+  constructor(private maxEntries: number, private maxBytes: number) {}
+
+  get(key: string): CachedImage | undefined {
     const v = this.map.get(key)
     if (v === undefined) return undefined
-    // 重新插入以更新访问序
     this.map.delete(key)
     this.map.set(key, v)
     return v
   }
-  set(key: string, value: Buffer): void {
-    if (this.map.has(key)) this.map.delete(key)
+
+  set(key: string, value: CachedImage): void {
+    // 单个结果超过总上限一半就不缓存，避免把热缓存全部挤空
+    if (value.data.byteLength > this.maxBytes / 2) return
+    const existing = this.map.get(key)
+    if (existing) {
+      this.totalBytes -= existing.data.byteLength
+      this.map.delete(key)
+    }
     this.map.set(key, value)
-    if (this.map.size > this.max) {
-      const oldest = this.map.keys().next().value
-      if (oldest !== undefined) this.map.delete(oldest)
+    this.totalBytes += value.data.byteLength
+
+    while (this.map.size > this.maxEntries || this.totalBytes > this.maxBytes) {
+      const oldestKey = this.map.keys().next().value
+      if (oldestKey === undefined) break
+      const oldest = this.map.get(oldestKey)
+      if (oldest) this.totalBytes -= oldest.data.byteLength
+      this.map.delete(oldestKey)
     }
   }
 }
 
-const cache = new LRU(MAX_CACHE_ENTRIES)
+const cache = new ByteBoundedLRU(MAX_CACHE_ENTRIES, MAX_CACHE_BYTES)
+const inflightByKey = new Map<string, Promise<TransformResult>>()
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -214,7 +212,6 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
-/** 并发池：同时最多 TRANSFORM_MAX_CONCURRENCY 个任务；排队中可被 AbortSignal 取消 */
 let inFlight = 0
 const queue: Array<() => void> = []
 
@@ -225,6 +222,9 @@ export async function withConcurrency<T>(
   throwIfAborted(signal)
 
   if (inFlight >= TRANSFORM_MAX_CONCURRENCY) {
+    if (queue.length >= MAX_QUEUE_LENGTH) {
+      throw new Error('Image transform queue saturated')
+    }
     await new Promise<void>((resolve, reject) => {
       const entry = () => {
         cleanup()
@@ -239,7 +239,6 @@ export async function withConcurrency<T>(
       const cleanup = () => signal?.removeEventListener('abort', onAbort)
       queue.push(entry)
       signal?.addEventListener('abort', onAbort, { once: true })
-      // 竞态：加入队列前已 abort
       if (signal?.aborted) onAbort()
     })
   }
@@ -255,14 +254,29 @@ export async function withConcurrency<T>(
   }
 }
 
-/**
- * 转码入口。passthrough=true 表示原样返回（GIF/SVG/不支持扩展名）。
- * 失败时抛错由路由层回落（返回原图）。
- */
+/** 等待共享 singleflight Promise，同时响应当前调用方的 AbortSignal */
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(v)
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(e)
+      },
+    )
+  })
+}
+
 export async function transformImage(opts: TransformOptions): Promise<TransformResult> {
   const ext = opts.ext.toLowerCase()
   if (!isTranscodable(ext)) {
-    // 非可转码图片（gif/svg/pdf/zip…）一律直通
     return passthroughResult(opts.data, ext)
   }
 
@@ -273,7 +287,6 @@ export async function transformImage(opts: TransformOptions): Promise<TransformR
     fmt,
     maxWidth,
     opts.mtimeMs ?? 0,
-    // 数据指纹只取长度 + 头尾几字节，够用于缓存键（同文件内容通常长度一致）
     opts.data.length,
     opts.data.subarray(0, 32).toString('hex'),
     opts.data.subarray(-32).toString('hex'),
@@ -281,21 +294,28 @@ export async function transformImage(opts: TransformOptions): Promise<TransformR
 
   const cached = cache.get(cacheKey)
   if (cached) {
-    return { data: cached, contentType: mimeFor(fmt), passthrough: false, info: { width: 0, height: 0, format: fmt } }
+    return {
+      data: cached.data,
+      contentType: mimeFor(fmt),
+      passthrough: false,
+      info: { width: cached.width, height: cached.height, format: fmt },
+    }
   }
 
-  return withConcurrency(async () => {
+  const shared = inflightByKey.get(cacheKey)
+  if (shared) {
+    return awaitWithSignal(shared, opts.signal)
+  }
+
+  const work = withConcurrency(async () => {
     throwIfAborted(opts.signal)
     try {
       return await encodeWithSharp(opts.data, ext, fmt, maxWidth, cacheKey)
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') throw e
       if (!mustTranscodeForBrowser(ext)) {
-        // 其它格式解码失败（损坏/不支持）→ 直通原字节，由客户端决定
         return passthroughResult(opts.data, ext)
       }
-      // Prebuilt sharp often lacks HEVC: metadata can succeed while pixels fail.
-      // Fall back to libheif-js (heic-decode), then re-encode via sharp.
       try {
         throwIfAborted(opts.signal)
         const raw = await decodeHeicToRgba(opts.data)
@@ -309,21 +329,43 @@ export async function transformImage(opts: TransformOptions): Promise<TransformR
       }
     }
   }, opts.signal)
+
+  inflightByKey.set(cacheKey, work)
+  work.finally(() => {
+    if (inflightByKey.get(cacheKey) === work) {
+      inflightByKey.delete(cacheKey)
+    }
+  }).catch(() => {})
+
+  return work
 }
 
 interface RgbaFrame {
   width: number
   height: number
-  data: Buffer
+  data: Uint8Array
 }
 
 async function decodeHeicToRgba(data: Buffer): Promise<RgbaFrame> {
   const { default: decodeHeic } = await import('heic-decode')
   const decoded = await decodeHeic({ buffer: data })
+  if (
+    !Number.isFinite(decoded.width) ||
+    !Number.isFinite(decoded.height) ||
+    decoded.width <= 0 ||
+    decoded.height <= 0 ||
+    decoded.width * decoded.height > MAX_INPUT_PIXELS
+  ) {
+    throw new Error('Image dimensions exceed pixel limit')
+  }
+  // 零拷贝包装，避免整帧 RGBA 内存翻倍
+  const rawBytes = decoded.data instanceof Uint8Array
+    ? decoded.data
+    : new Uint8Array(decoded.data as ArrayBuffer)
   return {
     width: decoded.width,
     height: decoded.height,
-    data: Buffer.from(decoded.data),
+    data: rawBytes,
   }
 }
 
@@ -333,24 +375,23 @@ async function encodeRawRgba(
   maxWidth: number,
   cacheKey: string,
 ): Promise<TransformResult> {
-  let img = sharp(raw.data, {
+  const rawBuf = Buffer.from(raw.data.buffer, raw.data.byteOffset, raw.data.byteLength)
+  let img = sharp(rawBuf, {
+    limitInputPixels: MAX_INPUT_PIXELS,
     raw: { width: raw.width, height: raw.height, channels: 4 },
   })
   if (maxWidth > 0 && raw.width > maxWidth) {
     img = img.resize({ width: maxWidth, withoutEnlargement: true, fit: 'inside' })
   }
-  const out = await encodeSharpPipeline(img, fmt, maxWidth)
-  const outMeta = await sharp(out).metadata()
-  cache.set(cacheKey, out)
+  const { data: out, info } = await encodeSharpPipeline(img, fmt, maxWidth)
+  const w = info.width ?? raw.width
+  const h = info.height ?? raw.height
+  cache.set(cacheKey, { data: out, width: w, height: h })
   return {
     data: out,
     contentType: mimeFor(fmt),
     passthrough: false,
-    info: {
-      width: outMeta.width ?? raw.width,
-      height: outMeta.height ?? raw.height,
-      format: fmt,
-    },
+    info: { width: w, height: h, format: fmt },
   }
 }
 
@@ -361,12 +402,14 @@ async function encodeWithSharp(
   maxWidth: number,
   cacheKey: string,
 ): Promise<TransformResult> {
-  const img = sharp(data)
+  const img = sharp(data, { limitInputPixels: MAX_INPUT_PIXELS })
   const meta = await img.metadata()
-  let width = meta.width ?? 0
-  let height = meta.height ?? 0
+  const width = meta.width ?? 0
+  const height = meta.height ?? 0
+  if (width * height > MAX_INPUT_PIXELS) {
+    throw new Error('Image dimensions exceed pixel limit')
+  }
   if (meta.format === 'svg') {
-    // sharp 能读 SVG，但这里仍直通（避免执行不可信向量）
     const passthrough = passthroughResult(data, ext)
     passthrough.info.format = 'svg'
     return passthrough
@@ -377,35 +420,38 @@ async function encodeWithSharp(
     return passthrough
   }
 
-  if (maxWidth > 0 && width > maxWidth) {
-    img.resize({ width: maxWidth, withoutEnlargement: true, fit: 'inside' })
+  // 自动纠正手机照片 EXIF 方向
+  let pipeline = img.rotate()
+  const orientedWidth = (meta.orientation ?? 1) >= 5 ? height : width
+  if (maxWidth > 0 && orientedWidth > maxWidth) {
+    pipeline = pipeline.resize({ width: maxWidth, withoutEnlargement: true, fit: 'inside' })
   }
 
-  const out = await encodeSharpPipeline(img, fmt, maxWidth)
-  const outMeta = await sharp(out).metadata()
-  cache.set(cacheKey, out)
+  const { data: out, info } = await encodeSharpPipeline(pipeline, fmt, maxWidth)
+  const w = info.width ?? width
+  const h = info.height ?? height
+  cache.set(cacheKey, { data: out, width: w, height: h })
   return {
     data: out,
     contentType: mimeFor(fmt),
     passthrough: false,
-    info: { width: outMeta.width ?? width, height: outMeta.height ?? height, format: fmt },
+    info: { width: w, height: h, format: fmt },
   }
 }
 
 async function encodeSharpPipeline(
-  img: sharp.Sharp,
+  img: ReturnType<typeof sharp>,
   fmt: OutputFormat,
   maxWidth: number,
-): Promise<Buffer> {
+): Promise<{ data: Buffer; info: { width?: number; height?: number } }> {
   if (fmt === 'avif') {
-    // 缩略图用低 effort，避免瀑布流并发时 AVIF 把连接池拖死
     const effort = maxWidth > 0 && maxWidth <= 800 ? 2 : 4
-    return img.avif({ quality: 60, effort }).toBuffer()
+    return img.avif({ quality: 60, effort }).toBuffer({ resolveWithObject: true })
   }
   if (fmt === 'webp') {
-    return img.webp({ quality: maxWidth > 0 && maxWidth <= 800 ? 72 : 80 }).toBuffer()
+    return img.webp({ quality: maxWidth > 0 && maxWidth <= 800 ? 72 : 80 }).toBuffer({ resolveWithObject: true })
   }
-  return img.jpeg({ quality: 80, mozjpeg: true }).toBuffer()
+  return img.jpeg({ quality: 80, mozjpeg: true }).toBuffer({ resolveWithObject: true })
 }
 
 function passthroughResult(data: Buffer, ext: string): TransformResult {
@@ -430,10 +476,4 @@ function passthroughResult(data: Buffer, ext: string): TransformResult {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 辅助：判断是否是应直通但不该转码的格式（供路由层快速短路，无需读字节）
-// ---------------------------------------------------------------------------
-
-/** 这些扩展名永远直通（动图/矢量/文档），不进转码路径 */
 export const NON_TRANSCODABLE_IMAGE_EXTS = new Set(['.gif', '.svg', '.ico', '.bmp', '.avif'])
-

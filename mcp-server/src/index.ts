@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * vmd-mcp-server
  *
@@ -9,6 +9,7 @@
  * Configuration (environment variables):
  *   VMD_BASE_URL    - vmd server base URL, e.g. http://localhost:8197
  *   VMD_SHARE_TOKEN - share token from vmd (get from share dialog)
+ *   VMD_MOUNT_ALIAS - optional mount alias for multi-mount mode (e.g. "docs")
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -22,6 +23,7 @@ import { z } from "zod";
 
 const BASE_URL = process.env.VMD_BASE_URL?.replace(/\/$/, "") ?? "";
 const SHARE_TOKEN = process.env.VMD_SHARE_TOKEN ?? "";
+const MOUNT_ALIAS = (process.env.VMD_MOUNT_ALIAS ?? "").trim().replace(/^\/+|\/+$/g, "");
 const CHARACTER_LIMIT = 25000;
 
 function validateConfig(): void {
@@ -32,14 +34,32 @@ function validateConfig(): void {
     console.error(
       `ERROR: Missing required environment variables: ${missing.join(", ")}\n` +
       `  VMD_BASE_URL    - vmd server URL, e.g. http://localhost:8197\n` +
-      `  VMD_SHARE_TOKEN - share token from the vmd share dialog`
+      `  VMD_SHARE_TOKEN - share token from the vmd share dialog\n` +
+      `  VMD_MOUNT_ALIAS - optional mount alias when vmd runs in --workspace multi mode`
     );
     process.exit(1);
   }
 }
 
-function shareApiUrl(path: string): string {
-  return `${BASE_URL}/share/${SHARE_TOKEN}${path}`;
+export function shareApiUrl(path: string): string {
+  const mountPrefix = MOUNT_ALIAS ? `/m/${encodeURIComponent(MOUNT_ALIAS)}` : "";
+  return `${BASE_URL}${mountPrefix}/share/${encodeURIComponent(SHARE_TOKEN)}${path}`;
+}
+
+/** 按路径段分别编码，保留 '/' 分隔符，避免 '%2F' 被 Nginx/Traefik 反向代理拒绝 */
+export function encodeRelPath(relPath: string): string {
+  return relPath
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .split("/")
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join("/");
+}
+
+function maskToken(token: string): string {
+  if (token.length <= 6) return "****";
+  return `${token.slice(0, 4)}****${token.slice(-2)}`;
 }
 
 // ============================================================
@@ -84,6 +104,12 @@ async function vmdGet<T>(path: string, params?: Record<string, string | number>)
     timeout: 15000,
     headers: { Accept: "application/json" },
   });
+  const contentType = String(response.headers?.["content-type"] ?? "").toLowerCase();
+  if (contentType.includes("text/html") || typeof response.data === "string") {
+    throw new Error(
+      "Unexpected HTML response from vmd server. If vmd runs in --workspace multi mode, set VMD_MOUNT_ALIAS."
+    );
+  }
   return response.data;
 }
 
@@ -101,15 +127,25 @@ async function vmdGetText(path: string): Promise<string> {
 
 function handleError(error: unknown): string {
   if (error instanceof AxiosError) {
-    const axiosErr = error as AxiosError;
+    const axiosErr = error as AxiosError<{ error?: string }>;
     if (axiosErr.response) {
+      const serverMsg = axiosErr.response.data?.error;
       switch (axiosErr.response.status) {
+        case 400:
+          if (serverMsg && /not a folder share/i.test(serverMsg)) {
+            return "Error: This token is a single-file share (not a folder share). Call vmd_read_file directly with the shared file path.";
+          }
+          return `Error: Bad request${serverMsg ? ` (${serverMsg})` : ""}`;
+        case 401:
+          return "Error: Unauthorized. Check that VMD_MOUNT_ALIAS is set correctly for multi-mount mode and that the share token is valid.";
         case 410:
           return "Error: Share link has expired or does not exist. Ask the owner to generate a new share link.";
         case 403:
           return "Error: Access denied. This path is outside the shared scope.";
         case 404:
           return "Error: File or directory not found. Use vmd_list_files to browse available paths.";
+        case 413:
+          return "Error: File is too large for text preview.";
         default:
           return `Error: API request failed with status ${axiosErr.response.status}`;
       }
@@ -157,7 +193,7 @@ function truncate(text: string, source: string): string {
 
 const server = new McpServer({
   name: "vmd-mcp-server",
-  version: "1.0.0",
+  version: "1.1.0",
 });
 
 // ─────────────────────────────────────────────────────────────
@@ -169,30 +205,11 @@ server.registerTool(
     title: "List vmd Shared Files",
     description: `List the directory tree of a vmd shared folder.
 
-Returns all files and subdirectories accessible through the current share token.
-Folder shares expose the entire subtree; file shares only expose the single file.
+Returns all files and subdirectories accessible through the current folder share token.
+Note: Only folder shares support listing; single-file shares return an error (use vmd_read_file directly).
 
 Args:
-  - response_format ('markdown' | 'json'): Output format (default: 'markdown')
-    - markdown: Indented tree with icons and file sizes, suitable for reading
-    - json: Raw FileNode array for programmatic processing
-
-Returns (markdown):
-  Indented tree like:
-    📁 src  [src]
-      📁 client  [src/client]
-        📄 App.tsx (12.3K)  [src/client/App.tsx]
-
-Returns (json):
-  Array of FileNode objects:
-  [{ "name": string, "type": "file"|"folder", "path": string, "size"?: string, "children"?: FileNode[] }]
-
-Use vmd_read_file with the 'path' value to read any file.
-
-Examples:
-  - Use when: "What files are in the shared folder?" -> call with default params
-  - Use when: "List all TypeScript files" -> call then filter by extension
-  - Don't use when: You already know the exact file path (use vmd_read_file directly)`,
+  - response_format ('markdown' | 'json'): Output format (default: 'markdown')`,
     inputSchema: z.object({
       response_format: z
         .nativeEnum(ResponseFormat)
@@ -209,12 +226,14 @@ Examples:
   async ({ response_format }) => {
     try {
       const tree = await vmdGet<FileNode[]>("/api/files");
+      if (!Array.isArray(tree)) {
+        throw new Error("Expected a directory tree array from /api/files");
+      }
 
       if (response_format === ResponseFormat.JSON) {
         const text = truncate(JSON.stringify(tree, null, 2), "vmd_list_files");
         return {
           content: [{ type: "text", text }],
-          structuredContent: { tree },
         };
       }
 
@@ -240,24 +259,11 @@ server.registerTool(
     description: `Read the content of a file from the vmd share.
 
 Returns the raw text content of the specified file.
-For file shares, use the exact path shown in __VMD_SHARE_PATH__.
-For folder shares, use relative paths as returned by vmd_list_files.
+For folder shares, pass relative paths returned by vmd_list_files.
+For single-file shares, pass the shared file's relative path configured by the owner.
 
 Args:
-  - path (string): Relative file path within the share, e.g. "src/client/App.tsx"
-
-Returns:
-  Raw text content of the file (Markdown, code, plain text, etc.)
-
-Error cases:
-  - "File not found" -> Use vmd_list_files to find the correct path
-  - "Share expired"  -> Ask the owner to regenerate the share link
-  - "Access denied"  -> Path is outside the shared scope
-
-Examples:
-  - Use when: "Show me the README" -> path="README.md"
-  - Use when: "Read the main server file" -> path="src/server/index.ts"
-  - Don't use when: You need to search across files (use vmd_search instead)`,
+  - path (string): Relative file path within the share, e.g. "src/client/App.tsx"`,
     inputSchema: z.object({
       path: z
         .string()
@@ -273,7 +279,11 @@ Examples:
   },
   async ({ path }) => {
     try {
-      const content = await vmdGetText(`/api/file/${encodeURIComponent(path)}`);
+      const encoded = encodeRelPath(path);
+      if (!encoded) {
+        return { isError: true, content: [{ type: "text", text: "Error: Invalid empty path." }] };
+      }
+      const content = await vmdGetText(`/api/file/${encoded}`);
       const text = truncate(content, `vmd_read_file(${path})`);
       return { content: [{ type: "text", text }] };
     } catch (error) {
@@ -289,39 +299,16 @@ server.registerTool(
   "vmd_search",
   {
     title: "Search vmd Shared Files",
-    description: `Search files in the vmd share by filename or content.
+    description: `Search files in a vmd shared folder by filename or content.
 
 Two search modes:
-  - name: Fast client-side filename matching (case-insensitive substring)
-  - content: Full-text grep search across all text files (slower but thorough)
+  - name: Case-insensitive filename substring search
+  - content: Full-text literal grep search across text/code files (up to 3 matching lines per file)
 
 Args:
   - query (string): Search keyword or phrase
   - type ('name' | 'content'): Search mode (default: 'name')
-  - response_format ('markdown' | 'json'): Output format (default: 'markdown')
-
-Returns (markdown):
-  ## Results for 'query' (name/content search)
-  Found N files
-
-  ### filename.ts  [path/to/filename.ts]
-  - Line 42: matching line content
-  - Line 87: another matching line
-
-Returns (json):
-  Array of SearchResult:
-  [{ "filePath": string, "fileName": string, "matches": [{ "lineNumber": number, "lineContent": string }] }]
-
-Notes:
-  - content search returns up to 3 matching lines per file
-  - name search returns all matching files with empty matches array
-  - Only available for folder shares; file shares return an error
-
-Examples:
-  - Use when: "Find all files named App" -> query="App", type="name"
-  - Use when: "Find where ShareStore is used" -> query="ShareStore", type="content"
-  - Use when: "Which files import React?" -> query="import React", type="content"
-  - Don't use when: You know the exact path (use vmd_read_file instead)`,
+  - response_format ('markdown' | 'json'): Output format (default: 'markdown')`,
     inputSchema: z.object({
       query: z
         .string()
@@ -347,6 +334,9 @@ Examples:
   async ({ query, type, response_format }) => {
     try {
       const results = await vmdGet<SearchResult[]>("/api/search", { q: query, type });
+      if (!Array.isArray(results)) {
+        throw new Error("Expected a search result array from /api/search");
+      }
 
       if (!results.length) {
         return {
@@ -359,10 +349,7 @@ Examples:
 
       if (response_format === ResponseFormat.JSON) {
         const text = truncate(JSON.stringify(results, null, 2), "vmd_search");
-        return {
-          content: [{ type: "text", text }],
-          structuredContent: { results, total: results.length },
-        };
+        return { content: [{ type: "text", text }] };
       }
 
       const lines: string[] = [
@@ -381,10 +368,7 @@ Examples:
       }
 
       const text = truncate(lines.join("\n"), "vmd_search");
-      return {
-        content: [{ type: "text", text }],
-        structuredContent: { results, total: results.length },
-      };
+      return { content: [{ type: "text", text }] };
     } catch (error) {
       return { isError: true, content: [{ type: "text", text: handleError(error) }] };
     }
@@ -399,10 +383,11 @@ async function main(): Promise<void> {
   validateConfig();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  const mountSuffix = MOUNT_ALIAS ? `/m/${MOUNT_ALIAS}` : "";
   console.error(
     `vmd-mcp-server started\n` +
-    `  Base URL: ${BASE_URL}\n` +
-    `  Share:    ${BASE_URL}/share/${SHARE_TOKEN}`
+    `  Base URL: ${BASE_URL}${mountSuffix}\n` +
+    `  Token:    ${maskToken(SHARE_TOKEN)}`
   );
 }
 

@@ -5,7 +5,7 @@ import { readStartupConfig, resolveStartupMode } from './server/startup-mode.js'
 import type { MountConfig } from './types.js'
 
 // import.meta.dir 在 Bun 构建产物中返回当前文件所在目录（dist/）
-const __dirname: string = (import.meta as Record<string, unknown>).dir as string
+const __dirname: string = ((import.meta as unknown as Record<string, unknown>).dir as string | undefined)
   ?? resolve(new URL(import.meta.url).pathname, '..')
 
 const HELP = `

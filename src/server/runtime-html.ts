@@ -6,6 +6,7 @@
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { resolveMasonryRecurseDepth } from './masonry-config.js'
+import { safeInlineJson } from './path-safety.js'
 
 const RUNTIME_SCRIPT_RE = /<script>window\.__VMD_[\s\S]*?<\/script>\s*/g
 
@@ -34,8 +35,8 @@ export function renderDirIndexHtml(
   const html = readDistIndexHtml(distPath)
   const depth = resolveMasonryRecurseDepth()
   const body =
-    `window.__VMD_MODE__=${JSON.stringify(opts.mode)};` +
-    `window.__VMD_DIR_NAME__=${JSON.stringify(opts.dirName)};` +
-    `window.__VMD_MASONRY_RECURSE_DEPTH__=${JSON.stringify(depth)};`
+    `window.__VMD_MODE__=${safeInlineJson(opts.mode)};` +
+    `window.__VMD_DIR_NAME__=${safeInlineJson(opts.dirName)};` +
+    `window.__VMD_MASONRY_RECURSE_DEPTH__=${safeInlineJson(depth)};`
   return injectRuntimeScript(html, body)
 }

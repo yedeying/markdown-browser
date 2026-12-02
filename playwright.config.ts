@@ -35,8 +35,9 @@ export default defineConfig({
   webServer: {
     // 用 PATH 里的 bun（本地与 CI / setup-bun 都适用），避免写死 ~/.bun/bin。
     command: 'bun run build && bun --env-file=/dev/null dist/cli.js tests/fixtures/docs --port 8899',
-    url: 'http://localhost:8899',
-    reuseExistingServer: !process.env.CI,
+    // 使用专属 /healthz 探针且不复用外部未知进程，防止 8899 被其他 HTTP 服务占用导致误连
+    url: 'http://localhost:8899/healthz',
+    reuseExistingServer: false,
     timeout: 120000,
   },
 })

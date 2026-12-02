@@ -1,15 +1,15 @@
 import { Hono } from 'hono'
-import { readFileSync, writeFileSync, existsSync, statSync, readdirSync } from 'fs'
-import { promises as fsp } from 'node:fs'
-import { join, relative, extname, basename, dirname, resolve, sep } from 'path'
+import { readFileSync, writeFileSync, existsSync, statSync, readdirSync, lstatSync, realpathSync } from 'fs'
+import { join, relative, extname, basename, dirname } from 'path'
 import type { ShareToken, AuthConfig } from '../types.js'
 import { createAuthMiddleware } from './auth.js'
-import { SHARES_FILENAME, hasReservedSegment } from './reserved-files.js'
-import { decodeTextBuffer } from './decodeText.js'
+import { SHARES_FILENAME, hasReservedSegment, isReservedFilename } from './reserved-files.js'
+import { isUploadStagingPath } from './upload-sessions.js'
+import { decodeTextBuffer, MAX_TEXT_PREVIEW_BYTES } from './decodeText.js'
+import { createRangeFileResponse } from './http-range.js'
 import {
-  buildZipBuffer,
-  collectZipFiles,
   contentDispositionAttachment,
+  createZipDownloadStream,
   normalizeDownloadPath,
 } from './download-zip.js'
 import { stripVmdRuntimeScripts } from './runtime-html.js'
@@ -25,8 +25,29 @@ import {
   transformMaxWidth,
   NON_TRANSCODABLE_IMAGE_EXTS,
 } from './image-transform.js'
+import {
+  hasParentTraversalSegment,
+  isInsideRealPath,
+  PathForbiddenError,
+  resolveExistingInside,
+  safeDecodeURIComponent,
+  safeGrepSearch,
+  safeInlineJson,
+} from './path-safety.js'
 
 const SHARES_FILE = SHARES_FILENAME
+
+const SHARE_READONLY_ERROR = '分享链接为只读模式，不允许新建或修改文件'
+
+/** 单文件 Markdown 分享时，仅允许同目录加载这些安全静态媒体资源，防止读取 .env / .json / 其他文档 */
+const MARKDOWN_INLINE_MEDIA_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.bmp', '.avif',
+  '.heic', '.heif',
+  '.mp4', '.webm', '.ogg', '.mov', '.avi',
+  '.mp3', '.wav', '.m4a',
+])
+
+const EXECUTABLE_ASSET_EXTS = new Set(['.svg', '.html', '.htm', '.xhtml', '.xml', '.js', '.mjs'])
 
 // ============================================================
 // ShareStore
@@ -34,7 +55,7 @@ const SHARES_FILE = SHARES_FILENAME
 
 export class ShareStore {
   private filePath: string
-  private data: Record<string, Omit<ShareToken, 'token'>> = {}
+  private data: Record<string, Omit<ShareToken, 'token'>> = Object.create(null)
 
   constructor(basePath: string) {
     this.filePath = join(basePath, SHARES_FILE)
@@ -42,13 +63,20 @@ export class ShareStore {
   }
 
   private load() {
+    const clean: Record<string, Omit<ShareToken, 'token'>> = Object.create(null)
     try {
       if (existsSync(this.filePath)) {
-        this.data = JSON.parse(readFileSync(this.filePath, 'utf-8'))
+        const parsed = JSON.parse(readFileSync(this.filePath, 'utf-8')) as Record<string, Omit<ShareToken, 'token'>>
+        if (parsed && typeof parsed === 'object') {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (v && typeof v === 'object') clean[k] = v
+          }
+        }
       }
     } catch {
-      this.data = {}
+      // ignore corrupted store
     }
+    this.data = clean
   }
 
   private save() {
@@ -65,6 +93,7 @@ export class ShareStore {
   }
 
   resolveShare(token: string): ShareToken | null {
+    if (!token || !Object.prototype.hasOwnProperty.call(this.data, token)) return null
     const entry = this.data[token]
     if (!entry) return null
     if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
@@ -77,7 +106,7 @@ export class ShareStore {
   }
 
   deleteShare(token: string): boolean {
-    if (!this.data[token]) return false
+    if (!token || !Object.prototype.hasOwnProperty.call(this.data, token)) return false
     delete this.data[token]
     this.save()
     return true
@@ -106,14 +135,33 @@ export class ShareStore {
 // 工具函数
 // ============================================================
 
-const MIME: Record<string, string> = {
+const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html',
+  '.js': 'application/javascript',
+  '.css': 'text/css',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+}
+
+const ASSET_MIME: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
   '.gif': 'image/gif', '.svg': 'image/svg+xml', '.webp': 'image/webp',
+  '.avif': 'image/avif', '.bmp': 'image/bmp',
   '.heic': 'image/heic', '.heif': 'image/heif',
   '.ico': 'image/x-icon', '.pdf': 'application/pdf',
   '.mp4': 'video/mp4', '.webm': 'video/webm', '.ogg': 'video/ogg',
   '.mov': 'video/quicktime', '.avi': 'video/x-msvideo',
-  '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css',
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4',
+  '.css': 'text/css',
+}
+
+interface ShareTreeNode {
+  name: string
+  type: 'file' | 'folder'
+  path: string
+  size?: string
+  children?: ShareTreeNode[]
 }
 
 function formatSize(bytes: number): string {
@@ -122,66 +170,79 @@ function formatSize(bytes: number): string {
   return `${(bytes / 1048576).toFixed(1)}M`
 }
 
-function buildTree(dir: string, base: string) {
-  const IGNORE = new Set(['.git', 'node_modules', 'dist', '.DS_Store'])
+function buildTree(dir: string, base: string, realBase?: string, visited?: Set<string>): ShareTreeNode[] {
+  const IGNORE = new Set(['.git', 'node_modules', 'dist', '.DS_Store', '.vmd-upload', '.vmd-plugins'])
+  const rootReal = realBase ?? realpathSync(base)
+  const seen = visited ?? new Set<string>()
+  let dirReal: string
+  try {
+    dirReal = realpathSync(dir)
+    if (!isInsideRealPath(dirReal, rootReal, true)) return []
+    const dst = statSync(dirReal)
+    const dirKey = `${dst.dev}:${dst.ino}`
+    if (seen.has(dirKey)) return []
+    seen.add(dirKey)
+  } catch {
+    return []
+  }
+
   let entries: string[]
-  try { entries = readdirSync(dir).sort() } catch { return [] }
-  const folders: ReturnType<typeof buildTree> = []
-  const files: ReturnType<typeof buildTree> = []
+  try { entries = readdirSync(dirReal).sort() } catch { return [] }
+  const folders: ShareTreeNode[] = []
+  const files: ShareTreeNode[] = []
   for (const name of entries) {
-    if (name.startsWith('.')) continue
-    const full = join(dir, name)
-    let stat
-    try { stat = statSync(full) } catch { continue }
+    if (name.startsWith('.') || IGNORE.has(name) || isReservedFilename(name)) continue
+    const full = join(dirReal, name)
+    let lst
+    try { lst = lstatSync(full) } catch { continue }
+    let realFull = full
+    let stat = lst
+    if (lst.isSymbolicLink()) {
+      try {
+        realFull = realpathSync(full)
+        if (!isInsideRealPath(realFull, rootReal, false)) continue
+        stat = statSync(realFull)
+      } catch {
+        continue
+      }
+    }
     if (stat.isDirectory()) {
-      if (IGNORE.has(name)) continue
       let diskHasChild = false
       try {
-        for (const n of readdirSync(full)) {
-          if (n.startsWith('.')) continue
-          if (IGNORE.has(n)) continue
+        for (const n of readdirSync(realFull)) {
+          if (n.startsWith('.') || IGNORE.has(n) || isReservedFilename(n)) continue
           diskHasChild = true
           break
         }
       } catch { /* ignore */ }
-      const children = buildTree(full, base)
+      const children = buildTree(realFull, base, rootReal, seen)
       // 与 dir.ts 一致：磁盘上有子项的目录必须保留，即使空叶子被剪掉
       if (children.length > 0 || diskHasChild) {
-        folders.push({ name, type: 'folder', path: relative(base, full), children })
+        folders.push({ name, type: 'folder', path: relative(rootReal, full).replace(/\\/g, '/'), children })
       }
     } else if (stat.isFile()) {
-      // 与 dir.ts 的 listDir 保持一致：未知扩展名文件也列入树，避免目录因过滤而消失。
-      files.push({ name, type: 'file', path: relative(base, full), size: formatSize(stat.size) })
+      files.push({ name, type: 'file', path: relative(rootReal, full).replace(/\\/g, '/'), size: formatSize(stat.size) })
     }
   }
   return [...folders, ...files]
 }
 
-function assertInBase(target: string, base: string): string {
-  const realBase = resolve(base)
-  const abs = resolve(base, target)
-  if (abs !== realBase && !abs.startsWith(realBase + sep)) throw new Error('Forbidden')
-  return abs
+function isReservedRequestPath(relPath: string): boolean {
+  const decoded = safeDecodeURIComponent(relPath)
+  if (decoded === null) return true
+  return hasReservedSegment(decoded) || isUploadStagingPath(decoded)
 }
 
-// 分享链接不需要登录，所以这里是服务端托管文件最危险的入口：
-// 一个文件夹分享链接就足以改写 .vmd-config.json 并劫持下次启动的根目录。
-const RESERVED_ERROR = '服务端托管文件不可通过分享接口访问'
-
-/**
- * 保留文件判定要在解码后做，但畸形的百分号编码会让 decodeURIComponent 抛错。
- * 这个判定跑在各 handler 自己的 try 之前，所以必须自己吞掉异常 ——
- * 否则 `/api/file/%` 之类的请求会从 404 变成 500。
- * 解不开的路径一律当作命中保留文件：它本来也定位不到任何真实文件。
- */
-function isReservedRequestPath(relPath: string): boolean {
-  let decoded: string
-  try {
-    decoded = decodeURIComponent(relPath)
-  } catch {
-    return true
-  }
-  return hasReservedSegment(decoded)
+function renderShareHtml(distPath: string, token: string, share: ShareToken): string {
+  let html = readFileSync(join(distPath, 'index.html'), 'utf-8')
+  html = stripVmdRuntimeScripts(html)
+  const inject =
+    `<script>` +
+    `window.__VMD_SHARE_TOKEN__=${safeInlineJson(token)};` +
+    `window.__VMD_SHARE_TYPE__=${safeInlineJson(share.type)};` +
+    `window.__VMD_SHARE_PATH__=${safeInlineJson(share.path)};` +
+    `</script>`
+  return html.replace('</head>', inject + '</head>')
 }
 
 // ============================================================
@@ -193,9 +254,13 @@ function isReservedRequestPath(relPath: string): boolean {
 
 export function createShareApiRoutes(
   app: Hono,
+  basePath: string,
   store: ShareStore,
   authConfig: AuthConfig | null,
+  opts: { mountPrefix?: string } = {},
 ) {
+  const mountPrefix = opts.mountPrefix || ''
+
   // 无密码模式：管理接口直接放行；有密码：复用认证中间件
   if (authConfig) {
     app.use('/api/share/*', createAuthMiddleware(authConfig))
@@ -205,18 +270,62 @@ export function createShareApiRoutes(
   // POST /api/share — 创建分享
   app.post('/api/share', async (c) => {
     try {
-      const { path, type, ttl } = await c.req.json() as {
-        path: string
-        type: 'file' | 'folder'
-        ttl: number | null  // 秒，null=永久
+      const body = await c.req.json() as {
+        path?: unknown
+        type?: unknown
+        ttl?: unknown
       }
-      if (!path || !type) return c.json({ ok: false, error: 'path and type required' }, 400)
-      const expiresAt = ttl ? Date.now() + ttl * 1000 : null
-      const token = store.createShare(path, type, expiresAt)
-      const origin = c.req.header('origin') || `${c.req.header('x-forwarded-proto') || 'http'}://${c.req.header('host')}`
-      return c.json({ ok: true, token, url: `${origin}/share/${token}` })
-    } catch (e) {
-      return c.json({ ok: false, error: String(e) }, 500)
+      const rawPath = typeof body.path === 'string' ? body.path.trim() : ''
+      const type = body.type
+      if (!rawPath || (type !== 'file' && type !== 'folder')) {
+        return c.json({ ok: false, error: 'path and valid type (file|folder) required' }, 400)
+      }
+      if (hasParentTraversalSegment(rawPath) || hasReservedSegment(rawPath) || isUploadStagingPath(rawPath)) {
+        return c.json({ ok: false, error: 'Invalid share path' }, 403)
+      }
+
+      const normalizedPath = rawPath === '.' ? '.' : rawPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+      let targetReal: string
+      try {
+        targetReal = resolveExistingInside(basePath, normalizedPath === '.' ? '' : normalizedPath, {
+          allowSelf: type === 'folder',
+        })
+      } catch (e) {
+        if (e instanceof PathForbiddenError) {
+          return c.json({ ok: false, error: 'Forbidden' }, 403)
+        }
+        return c.json({ ok: false, error: 'Target path not found' }, 404)
+      }
+
+      const st = statSync(targetReal)
+      if (type === 'file' && !st.isFile()) {
+        return c.json({ ok: false, error: 'Target is not a file' }, 400)
+      }
+      if (type === 'folder' && !st.isDirectory()) {
+        return c.json({ ok: false, error: 'Target is not a folder' }, 400)
+      }
+
+      const ttlNum = body.ttl === null || body.ttl === undefined ? null : Number(body.ttl)
+      if (ttlNum !== null && (!Number.isFinite(ttlNum) || ttlNum <= 0)) {
+        return c.json({ ok: false, error: 'Invalid ttl' }, 400)
+      }
+
+      const expiresAt = ttlNum ? Date.now() + ttlNum * 1000 : null
+      const token = store.createShare(normalizedPath, type, expiresAt)
+
+      // 优先从请求 URL 提取 origin，不盲信外部伪造头
+      let origin = ''
+      try {
+        origin = new URL(c.req.url).origin
+      } catch { /* ignore */ }
+      if (!origin || origin === 'null') {
+        const host = c.req.header('host')
+        const proto = c.req.header('x-forwarded-proto')?.split(',')[0].trim() || 'http'
+        origin = host ? `${proto}://${host}` : ''
+      }
+      return c.json({ ok: true, token, url: `${origin}${mountPrefix}/share/${token}` })
+    } catch {
+      return c.json({ ok: false, error: 'Failed to create share' }, 500)
     }
   })
 
@@ -234,13 +343,12 @@ export function createShareApiRoutes(
 }
 
 // ============================================================
-// 分享页面路由（无需认证）
-// GET /share/:token             分享页面（注入 token 的 index.html）
-// GET /share/:token/api/files   文件夹树（仅分享文件夹内）
-// GET /share/:token/api/file/*  文件内容（只读）
-// GET /share/:token/api/asset/* 资源文件
+// 分享页面路由（无需认证，严格只读）
+// GET /share/:token                分享页面（注入 token 的 index.html）
+// GET /share/:token/api/files      文件夹树（仅分享文件夹内）
+// GET /share/:token/api/file/*     文件内容（只读）
+// GET /share/:token/api/asset/*    资源文件（只读）
 // GET /share/:token/api/download/* 下载
-// POST /share/:token/api/touch  新建文件（仅文件夹分享）
 // ============================================================
 
 export function createSharePageRoutes(
@@ -249,16 +357,20 @@ export function createSharePageRoutes(
   distPath: string,
   store: ShareStore,
 ) {
-  /** 解析 token，已过期返回 null */
-  function getShare(token: string) {
+  function getShare(token: string): ShareToken | null {
     return store.resolveShare(token)
   }
 
-  function expiredResponse(c: ReturnType<Hono['fetch']> extends Promise<Response> ? never : Parameters<Hono['fetch']>[0], hono: Hono) {
-    return null
+  function resolveShareDir(share: ShareToken): string {
+    const rel = share.path === '.' ? '' : share.path
+    return resolveExistingInside(basePath, rel, { allowSelf: true })
   }
 
-  // GET /share/:token  → 返回注入了 token 的 index.html
+  function resolveShareFile(share: ShareToken): string {
+    return resolveExistingInside(basePath, share.path, { allowSelf: false })
+  }
+
+  // GET /share/:token → 返回注入了 token 的 index.html
   app.get('/share/:token', (c) => {
     const token = c.req.param('token')
     const share = getShare(token)
@@ -266,41 +378,40 @@ export function createSharePageRoutes(
       return c.html(renderExpiredPage(), 410)
     }
     try {
-      let html = readFileSync(join(distPath, 'index.html'), 'utf-8')
-      html = stripVmdRuntimeScripts(html)
-      // 注入分享上下文到 <head>
-      const inject = `<script>window.__VMD_SHARE_TOKEN__="${token}";window.__VMD_SHARE_TYPE__="${share.type}";window.__VMD_SHARE_PATH__="${share.path.replace(/"/g, '\\"')}";</script>`
-      html = html.replace('</head>', inject + '</head>')
+      const html = renderShareHtml(distPath, token, share)
+      c.header('Cache-Control', 'no-store')
       return c.html(html)
     } catch {
       return c.text('Not found', 404)
     }
   })
 
-  // SPA 子路由（前端路由）也要返回同样的页面
+  // SPA 子路由（前端路由）先验证 token，再决定返回静态资源或 SPA HTML
   app.get('/share/:token/*', async (c, next) => {
     const path = c.req.path
-    // API 路径：继续走后续路由
     if (path.includes('/api/')) return next()
-    // 静态资源：尝试返回文件
-    const suffix = path.replace(/^\/share\/[^/]+/, '')
-    if (suffix && suffix !== '/') {
-      try {
-        const filePath = join(distPath, suffix)
-        const content = readFileSync(filePath)
-        c.header('Content-Type', MIME[extname(filePath)] || 'application/octet-stream')
-        return c.body(content)
-      } catch { /* fallthrough */ }
-    }
-    // SPA fallback：同样注入 token
+
     const token = c.req.param('token')
     const share = getShare(token)
     if (!share) return c.html(renderExpiredPage(), 410)
+
+    const suffix = path.replace(/^\/share\/[^/]+/, '')
+    if (suffix && suffix !== '/') {
+      try {
+        const safeStatic = resolveExistingInside(distPath, suffix.replace(/^\/+/, ''), { allowSelf: false })
+        const ext = extname(safeStatic).toLowerCase()
+        if (ext && ext !== '.html') {
+          const content = readFileSync(safeStatic)
+          c.header('Content-Type', STATIC_MIME[ext] || 'application/octet-stream')
+          c.header('X-Content-Type-Options', 'nosniff')
+          return c.body(content)
+        }
+      } catch { /* fallthrough */ }
+    }
+
     try {
-      let html = readFileSync(join(distPath, 'index.html'), 'utf-8')
-      html = stripVmdRuntimeScripts(html)
-      const inject = `<script>window.__VMD_SHARE_TOKEN__="${token}";window.__VMD_SHARE_TYPE__="${share.type}";window.__VMD_SHARE_PATH__="${share.path.replace(/"/g, '\\"')}";</script>`
-      html = html.replace('</head>', inject + '</head>')
+      const html = renderShareHtml(distPath, token, share)
+      c.header('Cache-Control', 'no-store')
       return c.html(html)
     } catch {
       return c.text('Not found', 404)
@@ -317,56 +428,38 @@ export function createSharePageRoutes(
     const type = c.req.query('type') || 'name'
     if (!q.trim()) return c.json([])
 
-    const shareDirAbs = join(basePath, share.path)
+    let shareDirReal: string
+    try {
+      shareDirReal = resolveShareDir(share)
+    } catch {
+      return c.json({ error: 'Share directory unavailable' }, 404)
+    }
 
     if (type === 'name') {
-      // 文件名搜索
       const results: { filePath: string; fileName: string; matches: never[] }[] = []
-      function searchTree(nodes: ReturnType<typeof buildTree>) {
+      function searchTree(nodes: ShareTreeNode[]) {
         for (const node of nodes) {
+          if (results.length >= 200) return
           if (node.type === 'file' && node.name.toLowerCase().includes(q.toLowerCase())) {
             results.push({ filePath: node.path, fileName: node.name, matches: [] })
           } else if (node.type === 'folder' && node.children) {
-            searchTree(node.children as ReturnType<typeof buildTree>)
+            searchTree(node.children)
           }
         }
       }
-      searchTree(buildTree(shareDirAbs, shareDirAbs))
+      searchTree(buildTree(shareDirReal, shareDirReal))
       return c.json(results)
     }
 
-    // 全文搜索 grep（排除 dist/node_modules）
+    // 全文搜索：复用带 -F -e -- 防注入 + 超时 + 字节上限的安全 grep
     try {
-      const proc = Bun.spawn(
-        ['grep', '-r', '-i', '-n',
-          '--exclude-dir=dist', '--exclude-dir=node_modules', '--exclude-dir=.git',
-          '--include=*.md', '--include=*.markdown', '--include=*.txt',
-          '--include=*.js', '--include=*.ts', '--include=*.py',
-          '--include=*.json', '--include=*.yaml', '--include=*.yml',
-          '--include=*.sh', '--include=*.css', '--include=*.html',
-          q, shareDirAbs],
-        { stdout: 'pipe', stderr: 'pipe' }
-      )
-      const output = await new Response(proc.stdout).text()
-      await proc.exited
-      const fileMatches = new Map<string, { filePath: string; fileName: string; matches: { lineNumber: number; lineContent: string }[] }>()
-      for (const line of output.split('\n')) {
-        if (!line.trim()) continue
-        const match = line.match(/^(.+?):(\d+):(.*)$/)
-        if (!match) continue
-        const [, filePath, lineNumStr, lineContent] = match
-        const relPath = relative(shareDirAbs, filePath)
-        // grep 的 --include=*.json 会命中服务端托管文件
-        if (hasReservedSegment(relPath)) continue
-        if (!fileMatches.has(relPath)) {
-          fileMatches.set(relPath, { filePath: relPath, fileName: basename(filePath), matches: [] })
-        }
-        const entry = fileMatches.get(relPath)!
-        if (entry.matches.length < 3) {
-          entry.matches.push({ lineNumber: parseInt(lineNumStr), lineContent: lineContent.trim().slice(0, 120) })
-        }
-      }
-      return c.json([...fileMatches.values()])
+      const matched = await safeGrepSearch(shareDirReal, q, {
+        showHidden: false,
+        timeoutMs: 8_000,
+        maxBytes: 2 * 1024 * 1024,
+        maxFiles: 200,
+      })
+      return c.json(matched)
     } catch {
       return c.json({ error: 'Search failed' }, 500)
     }
@@ -377,9 +470,13 @@ export function createSharePageRoutes(
     const share = getShare(c.req.param('token'))
     if (!share) return c.json({ error: 'Share expired or not found' }, 410)
     if (share.type !== 'folder') return c.json({ error: 'Not a folder share' }, 400)
-    const shareDirAbs = join(basePath, share.path)
-    const tree = buildTree(shareDirAbs, shareDirAbs)
-    return c.json(tree)
+    try {
+      const shareDirReal = resolveShareDir(share)
+      const tree = buildTree(shareDirReal, shareDirReal)
+      return c.json(tree)
+    } catch {
+      return c.json({ error: 'Share directory unavailable' }, 404)
+    }
   })
 
   // GET /share/:token/api/file/* — 读取文件内容（只读）
@@ -387,44 +484,97 @@ export function createSharePageRoutes(
     const share = getShare(c.req.param('token'))
     if (!share) return c.json({ error: 'Share expired or not found' }, 410)
 
-    const relPath = c.req.path.replace(/^\/share\/[^/]+\/api\/file\//, '')
-    if (isReservedRequestPath(relPath)) {
+    const rawRel = c.req.path.replace(/^\/share\/[^/]+\/api\/file\//, '')
+    const decoded = safeDecodeURIComponent(rawRel)
+    if (decoded === null) return c.json({ error: 'Bad Request' }, 400)
+    if (isReservedRequestPath(rawRel)) {
       return c.json({ error: 'File not found' }, 404)
     }
+
     try {
-      const shareBase = share.type === 'folder'
-        ? join(basePath, share.path)
-        : basePath
-      const targetAbs = assertInBase(decodeURIComponent(relPath), shareBase)
-      // 单文件分享：只允许访问该文件本身
-      if (share.type === 'file') {
-        const shareAbs = join(basePath, share.path)
-        if (targetAbs !== resolve(shareAbs)) return c.json({ error: 'Forbidden' }, 403)
+      let targetReal: string
+      if (share.type === 'folder') {
+        const shareDirReal = resolveShareDir(share)
+        targetReal = resolveExistingInside(shareDirReal, decoded, { allowSelf: false })
+      } else {
+        const shareFileReal = resolveShareFile(share)
+        targetReal = resolveExistingInside(basePath, decoded, { allowSelf: false })
+        if (targetReal !== shareFileReal) {
+          return c.json({ error: 'Forbidden' }, 403)
+        }
       }
-      const content = decodeTextBuffer(readFileSync(targetAbs))
-      c.header('X-File-Name', encodeURIComponent(basename(targetAbs)))
+      const st = statSync(targetReal)
+      if (!st.isFile()) return c.json({ error: 'File not found' }, 404)
+      if (st.size > MAX_TEXT_PREVIEW_BYTES) {
+        return c.json({ error: 'File too large for text preview' }, 413)
+      }
+      const content = decodeTextBuffer(readFileSync(targetReal))
+      c.header('X-File-Name', encodeURIComponent(basename(targetReal)))
       return c.text(content)
-    } catch {
+    } catch (e) {
+      if (e instanceof PathForbiddenError) return c.json({ error: 'Forbidden' }, 403)
       return c.json({ error: 'File not found' }, 404)
     }
   })
 
-  // GET /share/:token/api/asset/* — 资源文件
+  // GET /share/:token/api/asset/* — 资源文件（严格限定边界）
   app.get('/share/:token/api/asset/*', async (c) => {
     const share = getShare(c.req.param('token'))
     if (!share) return c.json({ error: 'Share expired or not found' }, 410)
 
-    const relPath = c.req.path.replace(/^\/share\/[^/]+\/api\/asset\//, '')
-    if (isReservedRequestPath(relPath)) {
+    const rawRel = c.req.path.replace(/^\/share\/[^/]+\/api\/asset\//, '')
+    const decoded = safeDecodeURIComponent(rawRel)
+    if (decoded === null) return c.json({ error: 'Bad Request' }, 400)
+    if (isReservedRequestPath(rawRel)) {
       return c.json({ error: 'File not found' }, 404)
     }
+
     try {
-      const shareBase = share.type === 'folder'
-        ? join(basePath, share.path)
-        : join(basePath, dirname(share.path))
-      const targetAbs = assertInBase(decodeURIComponent(relPath), shareBase)
-      const content = readFileSync(targetAbs)
-      const ext = extname(targetAbs).toLowerCase()
+      const realBase = realpathSync(basePath)
+      let targetReal: string
+
+      if (share.type === 'folder') {
+        const shareDirReal = resolveShareDir(share)
+        targetReal = resolveExistingInside(shareDirReal, decoded, { allowSelf: false })
+      } else {
+        const shareFileReal = resolveShareFile(share)
+        const shareExt = extname(shareFileReal).toLowerCase()
+        const shareDir = dirname(shareFileReal)
+
+        // 先尝试按 basePath 解析（前端用 sharePath 直接请求图片/PDF/视频时）
+        let candidateReal: string | null = null
+        try {
+          const direct = resolveExistingInside(basePath, decoded, { allowSelf: false })
+          if (direct === shareFileReal) candidateReal = direct
+        } catch { /* fall through */ }
+
+        if (candidateReal) {
+          targetReal = candidateReal
+        } else if (shareExt === '.md' || shareExt === '.markdown') {
+          // 单文件 Markdown 分享允许加载其所在目录下的相对图片/媒体资源，但严禁读取其他文档或敏感文件
+          const relTarget = resolveExistingInside(shareDir, decoded, { allowSelf: false })
+          if (!isInsideRealPath(relTarget, realBase, false)) {
+            return c.json({ error: 'Forbidden' }, 403)
+          }
+          const targetExt = extname(relTarget).toLowerCase()
+          if (!MARKDOWN_INLINE_MEDIA_EXTS.has(targetExt)) {
+            return c.json({ error: 'Forbidden' }, 403)
+          }
+          targetReal = relTarget
+        } else {
+          return c.json({ error: 'Forbidden' }, 403)
+        }
+      }
+
+      const stat = statSync(targetReal)
+      if (!stat.isFile()) return c.json({ error: 'File not found' }, 404)
+
+      const ext = extname(targetReal).toLowerCase()
+      if (ext === '.mp4' || ext === '.webm' || ext === '.ogg' || ext === '.mov' || ext === '.avi') {
+        return createRangeFileResponse(targetReal, ASSET_MIME[ext] || 'application/octet-stream', c.req.header('range'))
+      }
+
+      const content = readFileSync(targetReal)
 
       if (isTranscodable(ext) && !NON_TRANSCODABLE_IMAGE_EXTS.has(ext)) {
         const explicitFmt = normalizeFmtParam(c.req.query('fmt'))
@@ -432,7 +582,6 @@ export function createSharePageRoutes(
         if (shouldTransformAsset(ext, explicitFmt, explicitW)) {
           const fmt = explicitFmt ?? fmtForExt(ext, pickOutputFormat(c.req.header('accept')))
           const maxWidth = transformMaxWidth(ext, explicitW)
-          const stat = statSync(targetAbs)
           try {
             const result = await transformImage({
               data: content,
@@ -446,8 +595,9 @@ export function createSharePageRoutes(
               c.header('Content-Type', result.contentType)
               c.header('Cache-Control', 'public, max-age=86400, immutable')
               c.header('Vary', 'Accept')
+              c.header('X-Content-Type-Options', 'nosniff')
               c.header('X-Vmd-Image-Transform', `${result.info.width}x${result.info.height} ${fmt}`)
-              return c.body(result.data)
+              return c.body(new Uint8Array(result.data.buffer as ArrayBuffer, result.data.byteOffset, result.data.byteLength))
             }
             if (mustTranscodeForBrowser(ext)) {
               return c.json({ error: 'Unable to transcode image for display' }, 415)
@@ -464,10 +614,15 @@ export function createSharePageRoutes(
         }
       }
 
-      c.header('Content-Type', MIME[ext] || 'application/octet-stream')
+      c.header('Content-Type', ASSET_MIME[ext] || 'application/octet-stream')
       c.header('Cache-Control', 'public, max-age=3600')
+      c.header('X-Content-Type-Options', 'nosniff')
+      if (EXECUTABLE_ASSET_EXTS.has(ext)) {
+        c.header('Content-Security-Policy', "default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; sandbox")
+      }
       return c.body(content)
-    } catch {
+    } catch (e) {
+      if (e instanceof PathForbiddenError) return c.json({ error: 'Forbidden' }, 403)
       return c.json({ error: 'File not found' }, 404)
     }
   })
@@ -477,29 +632,38 @@ export function createSharePageRoutes(
     const share = getShare(c.req.param('token'))
     if (!share) return c.json({ error: 'Share expired or not found' }, 410)
 
-    const relPath = c.req.path.replace(/^\/share\/[^/]+\/api\/download\//, '')
-    if (isReservedRequestPath(relPath)) {
+    const rawRel = c.req.path.replace(/^\/share\/[^/]+\/api\/download\//, '')
+    const decoded = safeDecodeURIComponent(rawRel)
+    if (decoded === null) return c.json({ error: 'Bad Request' }, 400)
+    if (isReservedRequestPath(rawRel)) {
       return c.json({ error: 'File not found' }, 404)
     }
+
     try {
-      const shareBase = share.type === 'folder'
-        ? join(basePath, share.path)
-        : basePath
-      const targetAbs = assertInBase(decodeURIComponent(relPath), shareBase)
-      if (share.type === 'file') {
-        const shareAbs = join(basePath, share.path)
-        if (targetAbs !== resolve(shareAbs)) return c.json({ error: 'Forbidden' }, 403)
+      let targetReal: string
+      if (share.type === 'folder') {
+        const shareDirReal = resolveShareDir(share)
+        targetReal = resolveExistingInside(shareDirReal, decoded, { allowSelf: false })
+      } else {
+        const shareFileReal = resolveShareFile(share)
+        targetReal = resolveExistingInside(basePath, decoded, { allowSelf: false })
+        if (targetReal !== shareFileReal) {
+          return c.json({ error: 'Forbidden' }, 403)
+        }
       }
-      const content = readFileSync(targetAbs)
-      const name = basename(targetAbs)
-      return new Response(content, {
+      const st = statSync(targetReal)
+      if (!st.isFile()) return c.json({ error: 'File not found' }, 404)
+      const name = basename(targetReal)
+      return new Response(Bun.file(targetReal), {
         headers: {
-          'Content-Type': MIME[extname(targetAbs).toLowerCase()] || 'application/octet-stream',
-          'Content-Disposition': `attachment; filename="${encodeURIComponent(name)}"`,
-          'Content-Length': String(content.length),
+          'Content-Type': ASSET_MIME[extname(targetReal).toLowerCase()] || 'application/octet-stream',
+          'Content-Disposition': contentDispositionAttachment(name),
+          'Content-Length': String(st.size),
+          'X-Content-Type-Options': 'nosniff',
         },
       })
-    } catch {
+    } catch (e) {
+      if (e instanceof PathForbiddenError) return c.json({ error: 'Forbidden' }, 403)
       return c.json({ error: 'File not found' }, 404)
     }
   })
@@ -515,74 +679,42 @@ export function createSharePageRoutes(
       if (!Array.isArray(paths) || paths.length === 0) {
         return c.json({ ok: false, error: 'paths required' }, 400)
       }
-      const shareBase = join(basePath, share.path)
+      const shareDirReal = resolveShareDir(share)
       for (const p of paths) {
         const n = normalizeDownloadPath(String(p || ''))
-        if (!n || n.includes('..') || hasReservedSegment(n)) {
+        if (!n || hasParentTraversalSegment(n)) {
           return c.json({ ok: false, error: '非法路径' }, 400)
         }
-        assertInBase(n, shareBase)
+        if (hasReservedSegment(n) || isUploadStagingPath(n)) {
+          return c.json({ ok: false, error: '非法路径' }, 403)
+        }
+        resolveExistingInside(shareDirReal, n, { allowSelf: false })
       }
-      const { files, zipName } = collectZipFiles(shareBase, paths.map(String))
-      const zipped = buildZipBuffer(files)
-      return new Response(zipped, {
+      const { stream: zipStream, zipName } = createZipDownloadStream(shareDirReal, paths.map(String))
+      return new Response(zipStream, {
         headers: {
           'Content-Type': 'application/zip',
           'Content-Disposition': contentDispositionAttachment(zipName),
-          'Content-Length': String(zipped.byteLength),
+          'X-Content-Type-Options': 'nosniff',
         },
       })
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      if (e instanceof PathForbiddenError) return c.json({ ok: false, error: 'Forbidden' }, 403)
+      return c.json({ ok: false, error: '打包下载失败' }, 400)
     }
   })
 
-  // POST /share/:token/api/touch — 在分享文件夹内新建文件（只允许文件夹分享）
-  app.post('/share/:token/api/touch', async (c) => {
+  // POST /share/:token/api/touch & /save/* — 分享链接严格只读，拒绝一切匿名写入
+  app.post('/share/:token/api/touch', (c) => {
     const share = getShare(c.req.param('token'))
     if (!share) return c.json({ error: 'Share expired or not found' }, 410)
-    if (share.type !== 'folder') return c.json({ error: 'Not a folder share' }, 403)
-
-    try {
-      const { path: p } = await c.req.json() as { path: string }
-      if (!p) return c.json({ ok: false, error: 'path required' }, 400)
-      if (hasReservedSegment(p)) {
-        return c.json({ ok: false, error: RESERVED_ERROR }, 403)
-      }
-      const shareBase = join(basePath, share.path)
-      const abs = assertInBase(p, shareBase)
-      await fsp.mkdir(dirname(abs), { recursive: true })
-      await fsp.writeFile(abs, '', { flag: 'ax' })
-      return c.json({ ok: true })
-    } catch (e: unknown) {
-      const err = e as NodeJS.ErrnoException
-      if (err.code === 'EEXIST') return c.json({ ok: false, error: '文件已存在' }, 400)
-      return c.json({ ok: false, error: String(e) }, 500)
-    }
+    return c.json({ ok: false, error: SHARE_READONLY_ERROR }, 403)
   })
 
-  // POST /share/:token/api/save/* — 保存新建文件（仅允许文件夹分享）
-  app.post('/share/:token/api/save/*', async (c) => {
+  app.post('/share/:token/api/save/*', (c) => {
     const share = getShare(c.req.param('token'))
     if (!share) return c.json({ error: 'Share expired or not found' }, 410)
-    if (share.type !== 'folder') return c.json({ error: 'Not a folder share' }, 403)
-
-    const relPath = c.req.path.replace(/^\/share\/[^/]+\/api\/save\//, '')
-    if (isReservedRequestPath(relPath)) {
-      return c.json({ ok: false, error: RESERVED_ERROR }, 403)
-    }
-    try {
-      const shareBase = join(basePath, share.path)
-      const targetAbs = assertInBase(decodeURIComponent(relPath), shareBase)
-      const contentType = c.req.header('Content-Type') || ''
-      const content = contentType.includes('application/json')
-        ? (await c.req.json() as { content?: string }).content ?? ''
-        : await c.req.text()
-      writeFileSync(targetAbs, content, 'utf-8')
-      return c.json({ ok: true })
-    } catch (e) {
-      return c.json({ ok: false, error: String(e) }, 500)
-    }
+    return c.json({ ok: false, error: SHARE_READONLY_ERROR }, 403)
   })
 }
 
@@ -596,25 +728,29 @@ function renderExpiredPage(): string {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>链接已过期 · Markdown Browser</title>
+  <title>分享链接已过期 · Markdown Browser</title>
   <style>
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-      background: #0d1117; color: #c9d1d9;
-      min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    :root { --bg: #fff; --text: #24292f; --muted: #57606a; --border: #d0d7de; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #0d1117; --text: #c9d1d9; --muted: #8b949e; --border: #30363d; }
     }
-    .box { text-align: center; padding: 40px; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+      background: var(--bg); color: var(--text);
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+    }
+    .box { text-align: center; max-width: 360px; }
     .icon { font-size: 48px; margin-bottom: 16px; }
-    h1 { font-size: 20px; margin-bottom: 8px; }
-    p { color: #8b949e; font-size: 14px; }
+    h1 { font-size: 18px; font-weight: 600; margin-bottom: 8px; }
+    p { font-size: 14px; color: var(--muted); line-height: 1.6; }
   </style>
 </head>
 <body>
   <div class="box">
     <div class="icon">⏰</div>
-    <h1>此分享链接已过期或不存在</h1>
-    <p>请联系文件所有者重新生成分享链接</p>
+    <h1>分享链接已过期或不存在</h1>
+    <p>此链接可能已超过有效期或已被文件所有者取消分享。<br>请联系文件所有者重新生成分享链接。</p>
   </div>
 </body>
 </html>`

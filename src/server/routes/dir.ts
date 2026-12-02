@@ -5,11 +5,20 @@ import { promises as fsp } from 'node:fs'
 import { join, relative, basename, extname, dirname, resolve, sep } from 'path'
 import type { FileNode, SearchResult, AuthConfig } from '../../types.js'
 import { createDirWatcher } from '../watcher.js'
-import { createAuthMiddleware, createAuthRoutes } from '../auth.js'
+import { createAuthMiddleware, createAuthRoutes, sameOriginWriteGuard } from '../auth.js'
 import { ShareStore, createShareApiRoutes, createSharePageRoutes } from '../share.js'
 import { treeCache } from '../tree-cache.js'
-import { hasReservedSegment, isReservedFilename } from '../reserved-files.js'
-import { decodeTextBuffer } from '../decodeText.js'
+import { directoryContainsReserved, hasReservedSegment, isReservedFilename } from '../reserved-files.js'
+import {
+  hasParentTraversalSegment,
+  PathForbiddenError,
+  PathNotFoundError,
+  resolveExistingInside,
+  resolveWritableInside,
+  safeDecodeURIComponent,
+  safeGrepSearch,
+} from '../path-safety.js'
+import { decodeTextBuffer, MAX_TEXT_PREVIEW_BYTES } from '../decodeText.js'
 import {
   transformImage,
   pickOutputFormat,
@@ -22,7 +31,7 @@ import {
   transformMaxWidth,
   NON_TRANSCODABLE_IMAGE_EXTS,
 } from '../image-transform.js'
-import { parseBytesRange } from '../http-range.js'
+import { createRangeFileResponse } from '../http-range.js'
 import { extractVideoPoster } from '../video-poster.js'
 import { nowMs, perfLog, perfLogTimed } from '../perfLog.js'
 import {
@@ -36,9 +45,8 @@ import {
   writeUploadChunk,
 } from '../upload-sessions.js'
 import {
-  buildZipBuffer,
-  collectZipFiles,
   contentDispositionAttachment,
+  createZipDownloadStream,
   normalizeDownloadPath,
 } from '../download-zip.js'
 import { renderDirIndexHtml } from '../runtime-html.js'
@@ -74,7 +82,7 @@ const SITE_MIME: Record<string, string> = {
   '.wasm': 'application/wasm',
 }
 
-const IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.DS_Store', '.vmd-upload'])
+const IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.DS_Store', '.vmd-upload', '.vmd-plugins'])
 
 // 服务端托管文件（.vmd-config.json 等）决定启动根目录和分享令牌，
 // 一旦能经通用文件接口改写，客户端就能改写服务端行为。
@@ -247,10 +255,22 @@ function buildTree(scope: string, dir: string, base: string, relPath = '', depth
   return result
 }
 
-export function createDirRouter(basePath: string, distPath: string, authConfig: AuthConfig | null = null) {
+export interface DirRouterOptions {
+  readonly?: boolean
+  mountPrefix?: string
+}
+
+export function createDirRouter(
+  basePath: string,
+  distPath: string,
+  authConfig: AuthConfig | null = null,
+  opts: DirRouterOptions = {},
+) {
   const app = new Hono()
   const watcher = createDirWatcher(basePath)
   const shareStore = new ShareStore(basePath)
+  const isReadonly = !!opts.readonly
+  const mountPrefix = opts.mountPrefix || ''
   const cacheScope = `dir:${basePath}`
   // 含点文件的列表单独缓存，避免 showHidden=1 的响应污染默认（不含点文件）的缓存
   const hiddenCacheScope = `${cacheScope}#hidden`
@@ -323,7 +343,7 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
     c.header('Access-Control-Allow-Headers', 'Content-Type')
   })
 
-  app.options('*', (c) => c.text('', 204))
+  app.options('*', (c) => c.body(null, 204))
 
   // 分享页面路由必须在认证中间件之前注册（无需登录即可访问）
   createSharePageRoutes(app, basePath, distPath, shareStore)
@@ -332,6 +352,17 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
   if (authConfig) {
     createAuthRoutes(app, authConfig)
     app.use('*', createAuthMiddleware(authConfig))
+  }
+
+  // 防跨站 CSRF 写操作
+  app.use('/api/*', sameOriginWriteGuard)
+
+  // 只读挂载点强制拦截一切写/删/上传接口
+  if (isReadonly) {
+    const rejectReadonly = (c: { json: (data: unknown, status?: number) => Response }) =>
+      c.json({ ok: false, error: '当前挂载点为只读模式' }, 403)
+    app.use('/api/save/*', async (c) => rejectReadonly(c))
+    app.use('/api/fs/*', async (c) => rejectReadonly(c))
   }
 
   // GET /api/files - 文件树
@@ -346,15 +377,16 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
     const hasLazyParams = c.req.query('path') !== undefined || depthParam !== undefined
     const showHidden = wantsHidden(c.req.query('showHidden'))
 
-    // 路径越界检查
-    const targetDir = relPath ? join(basePath, relPath) : basePath
+    if (relPath && hasReservedSegment(relPath)) {
+      return c.json({ error: 'Not found' }, 404)
+    }
+
+    // 路径越界检查（含同前缀兄弟目录与符号链接校验）
+    let targetDir: string
     try {
-      const realBase = realpathSync(basePath)
-      const realTarget = realpathSync(targetDir)
-      if (!realTarget.startsWith(realBase)) {
-        return c.json({ error: 'Forbidden' }, 403)
-      }
-    } catch {
+      targetDir = resolveExistingInside(basePath, relPath, { allowSelf: true })
+    } catch (e) {
+      if (e instanceof PathForbiddenError) return c.json({ error: 'Forbidden' }, 403)
       return c.json({ error: 'Not found' }, 404)
     }
 
@@ -397,14 +429,9 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       return c.json({ error: 'Not found' }, 404)
     }
 
-    const target = join(basePath, relPath)
     try {
-      const realBase = realpathSync(basePath)
-      const realTarget = realpathSync(target)
-      if (!realTarget.startsWith(realBase)) {
-        return c.json({ error: 'Forbidden' }, 403)
-      }
-      const st = statSync(target)
+      const realTarget = resolveExistingInside(basePath, relPath, { allowSelf: false })
+      const st = statSync(realTarget)
       if (st.isDirectory()) {
         // 深链展开目录 → 注册按需 watch
         watcher.ensureWatched(relPath)
@@ -421,7 +448,8 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         })
       }
       return c.json({ error: 'Not found' }, 404)
-    } catch {
+    } catch (e) {
+      if (e instanceof PathForbiddenError) return c.json({ error: 'Forbidden' }, 403)
       return c.json({ error: 'Not found' }, 404)
     }
   })
@@ -430,8 +458,10 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
   app.get('/api/file/*', (c) => {
     const t0 = nowMs()
     const relPath = c.req.path.replace('/api/file/', '')
-    const decoded = decodeURIComponent(relPath)
-    const filePath = join(basePath, decoded)
+    const decoded = safeDecodeURIComponent(relPath)
+    if (decoded === null) {
+      return c.json({ error: 'Bad Request' }, 400)
+    }
 
     // 挂载点路径和分享令牌本身就是敏感信息：当作不存在
     if (hasReservedSegment(decoded)) {
@@ -439,12 +469,8 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
     }
 
     try {
-      const realBase = realpathSync(basePath)
-      const realFile = realpathSync(filePath)
-      if (!realFile.startsWith(realBase)) {
-        return c.json({ error: 'Forbidden' }, 403)
-      }
-      const st = statSync(filePath)
+      const realFile = resolveExistingInside(basePath, decoded, { allowSelf: false })
+      const st = statSync(realFile)
       if (st.isDirectory()) {
         perfLogTimed('GET /api/file', nowMs() - t0, {
           path: decoded,
@@ -453,7 +479,10 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         })
         return c.json({ error: 'File not found', reason: 'is-directory' }, 404)
       }
-      const buf = readFileSync(filePath)
+      if (st.size > MAX_TEXT_PREVIEW_BYTES) {
+        return c.json({ error: 'File too large for text preview' }, 413)
+      }
+      const buf = readFileSync(realFile)
       perfLogTimed('GET /api/file', nowMs() - t0, {
         path: decoded,
         kind: 'file',
@@ -463,6 +492,9 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       watcher.ensureWatched(parentRel(decoded))
       return c.text(decodeTextBuffer(buf))
     } catch (e) {
+      if (e instanceof PathForbiddenError) {
+        return c.json({ error: 'Forbidden' }, 403)
+      }
       perfLogTimed('GET /api/file', nowMs() - t0, {
         path: decoded,
         error: String(e),
@@ -474,34 +506,27 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
   // POST /api/save/:path - 保存文件
   app.post('/api/save/*', async (c) => {
     const relPath = c.req.path.replace('/api/save/', '')
-    const filePath = join(basePath, decodeURIComponent(relPath))
+    const decoded = safeDecodeURIComponent(relPath)
+    if (decoded === null || !decoded) {
+      return c.json({ error: 'Bad Request' }, 400)
+    }
 
-    if (hasReservedSegment(decodeURIComponent(relPath))) {
+    if (hasReservedSegment(decoded)) {
       return c.json({ error: RESERVED_ERROR }, 403)
     }
 
-    const ext = extname(decodeURIComponent(relPath)).toLowerCase()
+    const ext = extname(decoded).toLowerCase()
     if (BINARY_EXTS.has(ext)) {
       return c.json({ error: 'Binary files cannot be saved' }, 400)
     }
 
     try {
-      const realBase = realpathSync(basePath)
-      let realFile: string
-      try {
-        realFile = realpathSync(filePath)
-      } catch {
-        // 文件不存在时，验证父目录
-        realFile = join(realpathSync(join(filePath, '..')), basename(filePath))
-      }
-      if (!realFile.startsWith(realBase)) {
-        return c.json({ error: 'Forbidden' }, 403)
-      }
-      
+      const safeFilePath = resolveWritableInside(basePath, decoded, { allowSelf: false })
+
       // 解析请求体（支持纯文本和 JSON）
       const contentType = c.req.header('Content-Type') || ''
       let content: string
-      
+
       if (contentType.includes('application/json')) {
         const body = await c.req.json()
         content = typeof body.content === 'string' ? body.content : JSON.stringify(body)
@@ -509,11 +534,15 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         // 纯文本请求体
         content = await c.req.text()
       }
-      
-      writeFileSync(filePath, content, 'utf-8')
+
+      writeFileSync(safeFilePath, content, 'utf-8')
+      afterTreeMutation({ paths: [decoded] })
       return c.json({ ok: true })
     } catch (e) {
-      return c.json({ error: String(e) }, 500)
+      if (e instanceof PathForbiddenError) {
+        return c.json({ error: 'Forbidden' }, 403)
+      }
+      return c.json({ error: 'Failed to save file' }, 500)
     }
   })
 
@@ -545,71 +574,15 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       return c.json(results)
     }
 
-    // 全文搜索：grep + 超时 + 结果上限
+    // 全文搜索：安全 grep（-F -e -- 防选项注入）+ 超时 + 结果上限
     try {
-      const proc = Bun.spawn(
-        ['grep', '-r', '-i', '-n',
-          '--exclude-dir=.git', '--exclude-dir=node_modules', '--exclude-dir=dist',
-          '--include=*.md', '--include=*.markdown',
-          '--include=*.txt', '--include=*.jsonl', '--include=*.js', '--include=*.ts',
-          '--include=*.py', '--include=*.json', '--include=*.yaml',
-          '--include=*.yml', '--include=*.sh', '--include=*.css',
-          '--include=*.html', '--include=*.go', '--include=*.rs',
-          q, basePath],
-        { stdout: 'pipe', stderr: 'pipe' }
-      )
-
-      // 超时保护
-      const killTimer = setTimeout(() => {
-        try { proc.kill() } catch { /* ignore */ }
-      }, GREP_TIMEOUT_MS)
-
-      // 读取限定字节数
-      const chunks: Uint8Array[] = []
-      let total = 0
-      const reader = proc.stdout.getReader()
-      while (total < GREP_MAX_BYTES) {
-        const { value, done } = await reader.read()
-        if (done) break
-        chunks.push(value)
-        total += value.length
-      }
-      try { reader.releaseLock() } catch { /* ignore */ }
-      try { proc.kill() } catch { /* ignore */ }
-      clearTimeout(killTimer)
-
-      // 拼接并解析
-      const buf = new Uint8Array(total)
-      let offset = 0
-      for (const ch of chunks) { buf.set(ch, offset); offset += ch.length }
-      const output = new TextDecoder().decode(buf)
-
-      const fileMatches: Map<string, SearchResult> = new Map()
-      for (const line of output.split('\n')) {
-        if (!line.trim()) continue
-        if (fileMatches.size >= GREP_MAX_FILES) break
-        const match = line.match(/^(.+?):(\d+):(.*)$/)
-        if (!match) continue
-        const [, filePath, lineNumStr, lineContent] = match
-        const relPath = relative(basePath, filePath)
-        // grep 的 --include=*.json 会命中服务端托管文件，内容不能外泄
-        if (hasReservedSegment(relPath)) continue
-        // grep 会进入点目录：默认不显示隐藏文件时在此剔除
-        if (!showHidden && hasHiddenSegment(relPath)) continue
-        const fileName = basename(filePath)
-        if (!fileMatches.has(relPath)) {
-          if (fileMatches.size >= GREP_MAX_FILES) break
-          fileMatches.set(relPath, { filePath: relPath, fileName, matches: [] })
-        }
-        const entry = fileMatches.get(relPath)!
-        if (entry.matches.length < 3) {
-          entry.matches.push({
-            lineNumber: parseInt(lineNumStr),
-            lineContent: lineContent.trim().slice(0, 120),
-          })
-        }
-      }
-      results.push(...fileMatches.values())
+      const matched = await safeGrepSearch(basePath, q, {
+        showHidden,
+        timeoutMs: GREP_TIMEOUT_MS,
+        maxBytes: GREP_MAX_BYTES,
+        maxFiles: GREP_MAX_FILES,
+      })
+      results.push(...matched)
     } catch {
       return c.json({ error: 'Search failed' }, 500)
     }
@@ -659,14 +632,19 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
 
       const stat = statSync(realTarget)
       c.header('Content-Type', type)
+      c.header('X-Content-Type-Options', 'nosniff')
       // HTML 不缓存，其余静态资源短缓存
       c.header('Cache-Control', ext === '.html' || ext === '.htm'
         ? 'no-cache'
         : 'public, max-age=300')
       // 允许同源 iframe 嵌入
       c.header('X-Frame-Options', 'SAMEORIGIN')
+      // 强制沙箱（不含 allow-same-origin）：切断与主站 Cookie / 管理 API 的同源信任，同时允许站点相对 JS/CSS 正常运行
+      if (ext === '.html' || ext === '.htm' || ext === '.svg' || ext === '.xml') {
+        c.header('Content-Security-Policy', 'sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads')
+      }
       if (stat.size > 8 * 1024 * 1024) {
-        return c.body(stream(c, async (s) => {
+        return stream(c, async (s) => {
           const file = Bun.file(realTarget)
           const reader = file.stream().getReader()
           for (;;) {
@@ -674,7 +652,7 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
             if (done) break
             await s.write(value)
           }
-        }))
+        })
       }
       return c.body(readFileSync(realTarget))
     } catch {
@@ -685,18 +663,17 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
   // GET /api/asset/* - 提供 markdown 所在目录的相对资源（图片、文件等）
   app.get('/api/asset/*', async (c) => {
     const relPath = c.req.path.replace('/api/asset/', '')
-    const filePath = join(basePath, decodeURIComponent(relPath))
+    const decoded = safeDecodeURIComponent(relPath)
+    if (decoded === null) {
+      return c.json({ error: 'Bad Request' }, 400)
+    }
 
-    if (hasReservedSegment(decodeURIComponent(relPath))) {
+    if (hasReservedSegment(decoded)) {
       return c.json({ error: 'File not found' }, 404)
     }
 
     try {
-      const realBase = realpathSync(basePath)
-      const realFile = realpathSync(filePath)
-      if (!realFile.startsWith(realBase)) {
-        return c.json({ error: 'Forbidden' }, 403)
-      }
+      const filePath = resolveExistingInside(basePath, decoded, { allowSelf: false })
       const ext = extname(filePath).toLowerCase()
 
       // 视频封面：HEVC/MOV 浏览器常截黑帧，走 qlmanage/ffmpeg
@@ -713,7 +690,7 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
           c.header('Content-Type', poster.contentType)
           c.header('Cache-Control', 'public, max-age=86400')
           c.header('X-Vmd-Video-Poster', `${poster.width}x${poster.height}`)
-          return c.body(poster.data)
+          return c.body(new Uint8Array(poster.data.buffer as ArrayBuffer, poster.data.byteOffset, poster.data.byteLength))
         } catch (e) {
           if (e instanceof DOMException && e.name === 'AbortError') {
             return new Response(null, { status: 499, statusText: 'Client Closed Request' })
@@ -740,28 +717,10 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         '.avi': 'video/x-msvideo',
       }
 
-      // 视频：按 Range 流式切片，避免整文件 readFileSync 堵死点播
+      // 视频：按 Range 流式切片（支持 200 / 206 / 416），避免整文件 readFileSync 堵死点播
       if (VIDEO_EXTS.has(ext)) {
-        const stat = statSync(filePath)
-        const size = stat.size
         const type = mimeTypes[ext] || 'application/octet-stream'
-        const file = Bun.file(filePath)
-        c.header('Content-Type', type)
-        c.header('Cache-Control', 'public, max-age=3600')
-        c.header('Accept-Ranges', 'bytes')
-        const range = parseBytesRange(c.req.header('range'), size)
-        if (range) {
-          const { start, end } = range
-          const length = end - start + 1
-          c.header('Content-Range', `bytes ${start}-${end}/${size}`)
-          c.header('Content-Length', String(length))
-          return new Response(file.slice(start, end + 1), {
-            status: 206,
-            headers: c.res.headers,
-          })
-        }
-        c.header('Content-Length', String(size))
-        return new Response(file, { headers: c.res.headers })
+        return createRangeFileResponse(filePath, type, c.req.header('range'))
       }
 
       const content = readFileSync(filePath)
@@ -789,7 +748,7 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
               c.header('Cache-Control', 'public, max-age=86400, immutable')
               c.header('Vary', 'Accept')
               c.header('X-Vmd-Image-Transform', `${result.info.width}x${result.info.height} ${fmt}`)
-              return c.body(result.data)
+              return c.body(new Uint8Array(result.data.buffer as ArrayBuffer, result.data.byteOffset, result.data.byteLength))
             }
             if (mustTranscodeForBrowser(ext)) {
               return c.json({ error: 'Unable to transcode image for display' }, 415)
@@ -808,29 +767,39 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
 
       c.header('Content-Type', mimeTypes[ext] || 'application/octet-stream')
       c.header('Cache-Control', 'public, max-age=3600')
+      c.header('X-Content-Type-Options', 'nosniff')
+      if (ext === '.svg' || ext === '.html' || ext === '.htm' || ext === '.xml' || ext === '.xhtml' || ext === '.js' || ext === '.mjs') {
+        c.header('Content-Security-Policy', "default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; sandbox")
+      }
 
       return c.body(content)
-    } catch {
+    } catch (e) {
+      if (e instanceof PathForbiddenError) {
+        return c.json({ error: 'Forbidden' }, 403)
+      }
       return c.json({ error: 'File not found' }, 404)
     }
   })
 
   // GET /api/download/* — 单文件下载（attachment）
   app.get('/api/download/*', (c) => {
-    const relPath = normalizeDownloadPath(decodeURIComponent(c.req.path.replace('/api/download/', '')))
-    if (!relPath || relPath.includes('..')) {
+    const decoded = safeDecodeURIComponent(c.req.path.replace('/api/download/', ''))
+    if (decoded === null) {
+      return c.json({ error: '非法路径' }, 400)
+    }
+    const relPath = normalizeDownloadPath(decoded)
+    if (!relPath || hasParentTraversalSegment(relPath)) {
       return c.json({ error: '非法路径' }, 400)
     }
     if (hasReservedSegment(relPath) || isUploadStagingPath(relPath)) {
       return c.json({ error: 'File not found' }, 404)
     }
     try {
-      const abs = assertSafe(relPath, basePath)
+      const abs = resolveExistingInside(basePath, relPath, { allowSelf: false })
       const st = statSync(abs)
       if (!st.isFile()) {
         return c.json({ error: 'Not a file' }, 404)
       }
-      const content = readFileSync(abs)
       const name = basename(abs)
       const ext = extname(abs).toLowerCase()
       const mimeTypes: Record<string, string> = {
@@ -848,14 +817,18 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         '.txt': 'text/plain; charset=utf-8',
         '.json': 'application/json',
       }
-      return new Response(content, {
+      return new Response(Bun.file(abs), {
         headers: {
           'Content-Type': mimeTypes[ext] || 'application/octet-stream',
           'Content-Disposition': contentDispositionAttachment(name),
-          'Content-Length': String(content.byteLength),
+          'Content-Length': String(st.size),
+          'X-Content-Type-Options': 'nosniff',
         },
       })
-    } catch {
+    } catch (e) {
+      if (e instanceof PathForbiddenError) {
+        return c.json({ error: 'Forbidden' }, 403)
+      }
       return c.json({ error: 'File not found' }, 404)
     }
   })
@@ -870,22 +843,27 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       }
       for (const p of paths) {
         const n = normalizeDownloadPath(String(p || ''))
-        if (!n || n.includes('..')) return c.json({ ok: false, error: '非法路径' }, 400)
+        if (!n || hasParentTraversalSegment(n)) return c.json({ ok: false, error: '非法路径' }, 400)
         if (hasReservedSegment(n) || isUploadStagingPath(n)) {
           return c.json({ ok: false, error: RESERVED_ERROR }, 403)
         }
-        assertSafe(n, basePath)
+        resolveExistingInside(basePath, n, { allowSelf: false })
       }
-      const { files, zipName } = collectZipFiles(basePath, paths.map(String))
-      const zipped = buildZipBuffer(files)
-      return new Response(zipped, {
+      const { stream: zipStream, zipName } = createZipDownloadStream(basePath, paths.map(String))
+      return new Response(zipStream, {
         headers: {
           'Content-Type': 'application/zip',
           'Content-Disposition': contentDispositionAttachment(zipName),
-          'Content-Length': String(zipped.byteLength),
+          'X-Content-Type-Options': 'nosniff',
         },
       })
     } catch (e: unknown) {
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
+      if (e instanceof PathNotFoundError) {
+        return c.json({ ok: false, error: '文件不存在' }, 404)
+      }
       const err = e as { code?: string; message?: string }
       const status =
         err.code === 'BAD_REQUEST' || err.code === 'EMPTY' ? 400
@@ -893,7 +871,7 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         : err.code === 'RESERVED' ? 403
         : err.code === 'TOO_MANY' || err.code === 'TOO_LARGE' ? 400
         : 400
-      return c.json({ ok: false, error: err.message || String(e) }, status)
+      return c.json({ ok: false, error: err.message || '下载打包失败' }, status)
     }
   })
 
@@ -908,19 +886,21 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
     return stream(c, async (s) => {
       const writer = (data: string) => s.write(data)
       watcher.addClient(writer, clientId)
-      // 初始连接确认
+      // 初始连接确认（后续保活由 watcher 统一 25s 广播 ping，不再双重心跳交错写入）
       await s.write(`data: {"type":"ping"}\n\n`)
-      // 定期注释心跳保活，防止反代空闲超时强断 chunked 流
-      const heartbeat = setInterval(() => {
-        void s.write(': keepalive\n\n').catch(() => {})
-      }, 25000)
-      // 等待连接关闭
+      // 等待客户端断开或 watcher 主动关闭（如 multi 重建挂载）
       await new Promise<void>((resolve) => {
-        s.onAbort(() => {
-          clearInterval(heartbeat)
+        let done = false
+        let unsubClose: (() => void) | undefined
+        const finish = () => {
+          if (done) return
+          done = true
+          unsubClose?.()
           watcher.removeClient(writer, clientId)
           resolve()
-        })
+        }
+        unsubClose = watcher.onClose?.(finish)
+        s.onAbort(finish)
       })
     })
   })
@@ -999,14 +979,9 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
   // 文件管理 API
   // ===========================================================
 
-  /** 路径安全检查：确保 target 解析后不超出 base 目录 */
-  function assertSafe(target: string, base: string): string {
-    const realBase = resolve(base)
-    const abs = resolve(base, target)
-    if (abs !== realBase && !abs.startsWith(realBase + sep)) {
-      throw new Error('Path out of bounds')
-    }
-    return abs
+  /** 路径安全检查：确保 target 解析后的真实路径不超出 base 目录（含 symlink / 悬空软链防护） */
+  function assertSafe(target: string, base: string, allowSelf = false): string {
+    return resolveWritableInside(base, target, { allowSelf })
   }
 
   /** 对重名目标追加 _1 / _2 后缀，返回不冲突的路径 */
@@ -1038,16 +1013,29 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       if (anyReserved(...paths)) {
         return c.json({ ok: false, error: RESERVED_ERROR }, 403)
       }
-      let deleted = 0
+      const targets: string[] = []
       for (const p of paths) {
-        const abs = assertSafe(p, basePath)
+        if (typeof p !== 'string' || !p.trim()) {
+          return c.json({ ok: false, error: 'Invalid path' }, 400)
+        }
+        const abs = assertSafe(p, basePath, false)
+        if (directoryContainsReserved(abs)) {
+          return c.json({ ok: false, error: RESERVED_ERROR }, 403)
+        }
+        targets.push(abs)
+      }
+      let deleted = 0
+      for (const abs of targets) {
         await fsp.rm(abs, { recursive: true, force: true })
         deleted++
       }
       afterTreeMutation({ paths })
       return c.json({ ok: true, deleted })
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
+      return c.json({ ok: false, error: '删除失败' }, 400)
     }
   })
 
@@ -1060,20 +1048,27 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       if (anyReserved(p, newName)) {
         return c.json({ ok: false, error: RESERVED_ERROR }, 403)
       }
-      // 安全：newName 不允许路径分隔符或 ..
-      if (/[/\\]|\.\.\./.test(newName)) {
+      // 安全：newName 不允许路径分隔符、NUL、'.' 或 '..'
+      if (newName === '.' || newName === '..' || /[/\\\0]/.test(newName)) {
         return c.json({ ok: false, error: 'Invalid name' }, 400)
       }
-      const abs = assertSafe(p, basePath)
+      const abs = assertSafe(p, basePath, false)
+      if (directoryContainsReserved(abs)) {
+        return c.json({ ok: false, error: RESERVED_ERROR }, 403)
+      }
       const newAbs = join(dirname(abs), newName)
-      // 确保 newAbs 也在 basePath 内
-      assertSafe(relative(basePath, newAbs), basePath)
-      await fsp.rename(abs, newAbs)
-      const newPath = relative(basePath, newAbs)
+      // 确保 newAbs 也在 basePath 内（且不是根目录或指向外部的软链）
+      const realBase = realpathSync(basePath)
+      const safeNewAbs = assertSafe(relative(realBase, newAbs), basePath, false)
+      await fsp.rename(abs, safeNewAbs)
+      const newPath = relative(realBase, safeNewAbs).replace(/\\/g, '/')
       afterTreeMutation({ paths: [p, newPath] })
       return c.json({ ok: true, newPath })
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
+      return c.json({ ok: false, error: '重命名失败' }, 400)
     }
   })
 
@@ -1089,13 +1084,24 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       if (anyReserved(...paths, dest)) {
         return c.json({ ok: false, error: RESERVED_ERROR }, 403)
       }
-      const destAbs = assertSafe(dest, basePath)
+      const destAbs = assertSafe(dest, basePath, true)
+      const realBase = realpathSync(basePath)
+      const pairs: Array<{ abs: string; targetAbs: string }> = []
+      for (const p of paths) {
+        if (typeof p !== 'string' || !p.trim()) {
+          return c.json({ ok: false, error: 'Invalid path' }, 400)
+        }
+        const abs = assertSafe(p, basePath, false)
+        if (directoryContainsReserved(abs)) {
+          return c.json({ ok: false, error: RESERVED_ERROR }, 403)
+        }
+        const targetAbs = assertSafe(relative(realBase, join(destAbs, basename(abs))), basePath, false)
+        pairs.push({ abs, targetAbs })
+      }
       // 确保目标目录存在
       await fsp.mkdir(destAbs, { recursive: true })
       let moved = 0
-      for (const p of paths) {
-        const abs = assertSafe(p, basePath)
-        const targetAbs = join(destAbs, basename(abs))
+      for (const { abs, targetAbs } of pairs) {
         try {
           await fsp.rename(abs, targetAbs)
         } catch (e: unknown) {
@@ -1113,7 +1119,10 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       afterTreeMutation({ paths, dirs: [dest] })
       return c.json({ ok: true, moved })
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
+      return c.json({ ok: false, error: '移动失败' }, 400)
     }
   })
 
@@ -1128,11 +1137,21 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       if (anyReserved(...paths, dest)) {
         return c.json({ ok: false, error: RESERVED_ERROR }, 403)
       }
-      const destAbs = assertSafe(dest, basePath)
+      const destAbs = assertSafe(dest, basePath, true)
+      const sources: string[] = []
+      for (const p of paths) {
+        if (typeof p !== 'string' || !p.trim()) {
+          return c.json({ ok: false, error: 'Invalid path' }, 400)
+        }
+        const abs = assertSafe(p, basePath, false)
+        if (directoryContainsReserved(abs)) {
+          return c.json({ ok: false, error: RESERVED_ERROR }, 403)
+        }
+        sources.push(abs)
+      }
       await fsp.mkdir(destAbs, { recursive: true })
       let copied = 0
-      for (const p of paths) {
-        const abs = assertSafe(p, basePath)
+      for (const abs of sources) {
         const raw = join(destAbs, basename(abs))
         const targetAbs = await uniqueDest(raw)
         await fsp.cp(abs, targetAbs, { recursive: true })
@@ -1141,7 +1160,10 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       afterTreeMutation({ dirs: [dest] })
       return c.json({ ok: true, copied })
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
+      return c.json({ ok: false, error: '复制失败' }, 400)
     }
   })
 
@@ -1153,12 +1175,15 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       if (anyReserved(p)) {
         return c.json({ ok: false, error: RESERVED_ERROR }, 403)
       }
-      const abs = assertSafe(p, basePath)
+      const abs = assertSafe(p, basePath, false)
       await fsp.mkdir(abs, { recursive: true })
       afterTreeMutation({ paths: [p] })
       return c.json({ ok: true })
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
+      return c.json({ ok: false, error: '创建文件夹失败' }, 400)
     }
   })
 
@@ -1170,7 +1195,7 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       if (anyReserved(p)) {
         return c.json({ ok: false, error: RESERVED_ERROR }, 403)
       }
-      const abs = assertSafe(p, basePath)
+      const abs = assertSafe(p, basePath, false)
       // 确保父目录存在
       await fsp.mkdir(dirname(abs), { recursive: true })
       // flag:'ax' = exclusive create，文件已存在时报错
@@ -1178,11 +1203,14 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       afterTreeMutation({ paths: [p] })
       return c.json({ ok: true })
     } catch (e: unknown) {
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
       const err = e as NodeJS.ErrnoException
       if (err.code === 'EEXIST') {
         return c.json({ ok: false, error: '文件已存在' }, 400)
       }
-      return c.json({ ok: false, error: String(e) }, 400)
+      return c.json({ ok: false, error: '创建文件失败' }, 400)
     }
   })
 
@@ -1194,16 +1222,24 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
   app.post('/api/fs/upload', async (c) => {
     try {
       const rawPath = c.req.header('X-Vmd-Upload-Path') || ''
-      const p = normalizeUploadPath(decodeURIComponent(rawPath))
-      if (!p || p.includes('..')) return c.json({ ok: false, error: '非法路径', code: 'BAD_PATH' }, 400)
+      const decodedPath = safeDecodeURIComponent(rawPath)
+      if (decodedPath === null) {
+        return c.json({ ok: false, error: '非法路径', code: 'BAD_PATH' }, 400)
+      }
+      const p = normalizeUploadPath(decodedPath)
+      if (!p || hasParentTraversalSegment(p)) return c.json({ ok: false, error: '非法路径', code: 'BAD_PATH' }, 400)
       if (anyReserved(p) || isUploadStagingPath(p)) {
         return c.json({ ok: false, error: RESERVED_ERROR, code: 'RESERVED' }, 403)
       }
       const overwrite = c.req.header('X-Vmd-Upload-Overwrite') === '1'
-      assertSafe(p, basePath)
+      assertSafe(p, basePath, false)
+      const declaredLen = Number(c.req.header('content-length') || '')
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_FILE_SIZE) {
+        return c.json({ ok: false, error: `文件过大（最大 ${MAX_FILE_SIZE} 字节）` }, 413)
+      }
       const buf = new Uint8Array(await c.req.arrayBuffer())
       if (buf.byteLength > MAX_FILE_SIZE) {
-        return c.json({ ok: false, error: `文件过大（最大 ${MAX_FILE_SIZE} 字节）` }, 400)
+        return c.json({ ok: false, error: `文件过大（最大 ${MAX_FILE_SIZE} 字节）` }, 413)
       }
       try {
         const path = writeSingleUpload(basePath, p, buf, overwrite)
@@ -1214,10 +1250,17 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         if (err.code === 'EXISTS') {
           return c.json({ ok: false, error: '文件已存在', code: 'EXISTS' }, 409)
         }
+        if (err.code === 'RESERVED') {
+          return c.json({ ok: false, error: RESERVED_ERROR, code: 'RESERVED' }, 403)
+        }
         throw e
       }
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
+      const err = e as { message?: string }
+      return c.json({ ok: false, error: err.message || '上传失败' }, 400)
     }
   })
 
@@ -1227,14 +1270,14 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       const body = await c.req.json() as { path?: string; size?: number; overwrite?: boolean }
       const p = normalizeUploadPath(String(body.path || ''))
       const size = Number(body.size)
-      if (!p || p.includes('..') || !Number.isFinite(size) || size < 0) {
+      if (!p || hasParentTraversalSegment(p) || !Number.isFinite(size) || size < 0) {
         return c.json({ ok: false, error: '非法参数' }, 400)
       }
       if (anyReserved(p) || isUploadStagingPath(p)) {
         return c.json({ ok: false, error: RESERVED_ERROR, code: 'RESERVED' }, 403)
       }
-      assertSafe(p, basePath)
-      if (!body.overwrite && existsSync(join(basePath, p))) {
+      const targetAbs = assertSafe(p, basePath, false)
+      if (!body.overwrite && existsSync(targetAbs)) {
         return c.json({ ok: false, error: '文件已存在', code: 'EXISTS' }, 409)
       }
       const meta = initUploadSession(basePath, p, size, !!body.overwrite)
@@ -1245,7 +1288,11 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         received: meta.received,
       })
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
+      const err = e as { message?: string }
+      return c.json({ ok: false, error: err.message || '初始化上传失败' }, 400)
     }
   })
 
@@ -1257,11 +1304,16 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       if (!uploadId || !Number.isInteger(index)) {
         return c.json({ ok: false, error: '缺少 uploadId/index' }, 400)
       }
+      const declaredLen = Number(c.req.header('content-length') || '')
+      if (Number.isFinite(declaredLen) && declaredLen > CHUNK_SIZE) {
+        return c.json({ ok: false, error: `分片过大（最大 ${CHUNK_SIZE} 字节）` }, 413)
+      }
       const buf = new Uint8Array(await c.req.arrayBuffer())
       const meta = writeUploadChunk(basePath, uploadId, index, buf)
       return c.json({ ok: true, index, received: meta.received.length })
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      const err = e as { message?: string }
+      return c.json({ ok: false, error: err.message || '写入分片失败' }, 400)
     }
   })
 
@@ -1275,14 +1327,21 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         afterTreeMutation({ paths: [path] })
         return c.json({ ok: true, path })
       } catch (e: unknown) {
+        if (e instanceof PathForbiddenError) {
+          return c.json({ ok: false, error: 'Forbidden' }, 403)
+        }
         const err = e as { code?: string; message?: string }
         if (err.code === 'EXISTS') {
           return c.json({ ok: false, error: '文件已存在', code: 'EXISTS' }, 409)
         }
+        if (err.code === 'RESERVED') {
+          return c.json({ ok: false, error: RESERVED_ERROR, code: 'RESERVED' }, 403)
+        }
         throw e
       }
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      const err = e as { message?: string }
+      return c.json({ ok: false, error: err.message || '完成上传失败' }, 400)
     }
   })
 
@@ -1294,21 +1353,20 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
       deleteUploadSession(basePath, body.uploadId)
       return c.json({ ok: true })
     } catch (e: unknown) {
-      return c.json({ ok: false, error: String(e) }, 400)
+      const err = e as { message?: string }
+      return c.json({ ok: false, error: err.message || '删除会话失败' }, 400)
     }
   })
 
-  // 分享路由（管理 API + 页面路由，在静态文件服务之前注册）
-  createShareApiRoutes(app, shareStore, authConfig)
-  createSharePageRoutes(app, basePath, distPath, shareStore)
+  // 分享管理 API（页面路由已在认证中间件之前注册，勿重复注册）
+  createShareApiRoutes(app, basePath, shareStore, authConfig, { mountPrefix })
 
   // 静态文件服务（index.html 按请求注入目录名，避免多实例共享 dist 时标题互串）
   // ===========================================================
   const dirDisplayName = basename(basePath)
   app.get('/*', (c) => {
     const path = c.req.path === '/' ? '/index.html' : c.req.path
-    const filePath = join(distPath, path)
-    const ext = extname(filePath)
+    const ext = extname(path)
     const mimeTypes: Record<string, string> = {
       '.html': 'text/html',
       '.js': 'application/javascript',
@@ -1324,7 +1382,8 @@ export function createDirRouter(basePath: string, distPath: string, authConfig: 
         c.header('Cache-Control', 'no-store')
         return c.body(html)
       }
-      const content = readFileSync(filePath)
+      const safeFile = resolveExistingInside(distPath, path.replace(/^\/+/, ''), { allowSelf: false })
+      const content = readFileSync(safeFile)
       c.header('Content-Type', mimeTypes[ext] || 'application/octet-stream')
       return c.body(content)
     } catch {

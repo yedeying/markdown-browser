@@ -16,6 +16,7 @@ import UploadConflictModal from './UploadConflictModal.js'
 import { fsApi, fetchFilesTree } from '../utils/fsApi.js'
 import { filterVisible } from '../utils/hiddenFiles.js'
 import { sortNodes } from '../utils/sortNodes.js'
+import { findNodeByPath } from '../utils/treeNode.js'
 import {
   type FolderViewPref,
   type MasonryColSizePref,
@@ -70,22 +71,15 @@ function countGridCols(testid: string = 'folder-grid'): number {
 
 /** 键盘移动光标：先改 DOM class，再同步 React state，避免整表重绘前边框/底色脱节 */
 function applyKbFocus(mode: 'grid' | 'masonry', path: string): Element | null {
+  const scope = document.querySelector('[data-testid="folder-view"]') ?? document
   const sel = mode === 'masonry' ? '.masonry-tile.kb-focus' : '.folder-card.kb-focus'
-  for (const el of document.querySelectorAll(sel)) el.classList.remove('kb-focus')
-  const next = document.querySelector(`[data-path="${CSS.escape(path)}"]`)
+  for (const el of scope.querySelectorAll(sel)) el.classList.remove('kb-focus')
+  const itemSel = mode === 'masonry'
+    ? `.masonry-tile[data-path="${CSS.escape(path)}"]`
+    : `.folder-card[data-path="${CSS.escape(path)}"]`
+  const next = scope.querySelector(itemSel) ?? scope.querySelector(`[data-path="${CSS.escape(path)}"]`)
   next?.classList.add('kb-focus')
   return next
-}
-
-function findNodeByPath(nodes: FileNode[], path: string): FileNode | null {
-  for (const n of nodes) {
-    if (n.path === path) return n
-    if (n.children) {
-      const hit = findNodeByPath(n.children, path)
-      if (hit) return hit
-    }
-  }
-  return null
 }
 
 type CardSize = 's' | 'm' | 'l'
@@ -433,7 +427,8 @@ const FolderView: FunctionalComponent<Props> = ({
         const next = list[nextIdx]
         onSelectRef.current(next)
         requestAnimationFrame(() => {
-          scrollNavTarget(document.querySelector(`[data-path="${CSS.escape(next.path)}"]`))
+          const scope = document.querySelector('[data-testid="folder-view"]') ?? document
+          scrollNavTarget(scope.querySelector(`[data-path="${CSS.escape(next.path)}"]`))
         })
         return
       }
@@ -572,10 +567,13 @@ const FolderView: FunctionalComponent<Props> = ({
   }, [])
 
   // ── 文件管理操作 ──────────────────────────────────────────
+  /** 当前视图中可见的可选节点池（瀑布流递归模式下含子目录媒体） */
+  const selectableNodes = effectiveView === 'masonry' ? masonryNodes : children
+
   /** 获取"当前操作"的节点列表：多选有效则用多选，否则用右键目标 */
   const getTargetNodes = (fallbackNode: FileNode): FileNode[] => {
     if (selectedPaths.size > 1 && selectedPaths.has(fallbackNode.path)) {
-      return children.filter(n => selectedPaths.has(n.path))
+      return selectableNodes.filter(n => selectedPaths.has(n.path))
     }
     // 仅选中一项且右键该项：仍按单项目标（菜单不含「N 项」）
     if (selectedPaths.size === 1 && selectedPaths.has(fallbackNode.path)) {
@@ -708,13 +706,29 @@ const FolderView: FunctionalComponent<Props> = ({
     void pickPromise.then((picked) => startUpload(picked, targetDir))
   }, [startUpload])
 
+  const pendingConflictResolveRef = useRef<((d: ConflictDecision) => void) | null>(null)
+
   useEffect(() => {
     uploadManager.setConflictHandler(({ path, fileName }) =>
       new Promise<ConflictDecision>((resolve) => {
-        setUploadConflict({ path, fileName, resolve })
+        pendingConflictResolveRef.current = resolve
+        setUploadConflict({
+          path,
+          fileName,
+          resolve: (decision) => {
+            pendingConflictResolveRef.current = null
+            resolve(decision)
+          },
+        })
       }),
     )
-    return () => uploadManager.setConflictHandler(null)
+    return () => {
+      uploadManager.setConflictHandler(null)
+      if (pendingConflictResolveRef.current) {
+        pendingConflictResolveRef.current({ action: 'skip' })
+        pendingConflictResolveRef.current = null
+      }
+    }
   }, [])
 
   useEffect(() => {
@@ -1027,19 +1041,23 @@ const FolderView: FunctionalComponent<Props> = ({
       {
         label: isMulti ? `复制 ${targets.length} 项` : '复制',
         icon: 'copy',
-        onClick: () => { setBottomSheet(null); onCopy?.(targets) },
+        disabled: shareMode,
+        onClick: () => { setBottomSheet(null); if (!shareMode) onCopy?.(targets) },
       },
       {
         label: isMulti ? `剪切 ${targets.length} 项` : '剪切',
         icon: 'scissors',
-        onClick: () => { setBottomSheet(null); onCut?.(targets) },
+        disabled: shareMode,
+        onClick: () => { setBottomSheet(null); if (!shareMode) onCut?.(targets) },
       },
       {
         label: isMulti ? `删除 ${targets.length} 项` : '删除',
         icon: 'trash',
         danger: true,
+        disabled: shareMode,
         onClick: () => {
           setBottomSheet(null)
+          if (shareMode) return
           setModal({
             mode: 'confirm',
             node: target,
@@ -1070,13 +1088,14 @@ const FolderView: FunctionalComponent<Props> = ({
       onDragOver={(e) => {
         if (shareMode) return
         e.preventDefault()
-        e.dataTransfer.dropEffect = 'copy'
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
       }}
       onDrop={async (e) => {
         if (shareMode) return
         e.preventDefault()
         dragDepthRef.current = 0
         setDropActive(false)
+        if (!e.dataTransfer) return
         let targetDir = currentBrowsePath()
         const pathEl = (e.target as HTMLElement | null)?.closest?.('[data-path]') as HTMLElement | null
         const hitPath = pathEl?.dataset?.path
@@ -1095,7 +1114,7 @@ const FolderView: FunctionalComponent<Props> = ({
         // 选择模式工具栏
         <div class="folder-selection-bar">
           <span class="folder-selection-count">已选 {selectedPaths.size} 项</span>
-          <button class="btn" onClick={() => setSelectedPaths(new Set(children.map(n => n.path)))}>
+          <button class="btn" onClick={() => setSelectedPaths(new Set(selectableNodes.map(n => n.path)))}>
             全选
           </button>
           <button class="btn" onClick={() => { setSelectionMode(false); setSelectedPaths(new Set()) }}>
@@ -1104,7 +1123,7 @@ const FolderView: FunctionalComponent<Props> = ({
           <button
             class="btn"
             disabled={selectedPaths.size === 0}
-            onClick={() => onCopy?.(children.filter(n => selectedPaths.has(n.path)))}
+            onClick={() => onCopy?.(selectableNodes.filter(n => selectedPaths.has(n.path)))}
           >
             复制
           </button>
@@ -1113,7 +1132,7 @@ const FolderView: FunctionalComponent<Props> = ({
             disabled={selectedPaths.size === 0}
             style={{ color: selectedPaths.size > 0 ? 'var(--danger)' : undefined, borderColor: selectedPaths.size > 0 ? 'var(--danger)' : undefined }}
             onClick={() => {
-              const targets = children.filter(n => selectedPaths.has(n.path))
+              const targets = selectableNodes.filter(n => selectedPaths.has(n.path))
               if (targets.length > 0) {
                 setModal({
                   mode: 'confirm',
@@ -1272,11 +1291,16 @@ const FolderView: FunctionalComponent<Props> = ({
               )}
             </div>
           )}
-          <button class="btn" title="新建文件夹" onClick={() => setModal({ mode: 'mkdir' })}>+ 文件夹</button>
-          <button class="btn" title="新建文件" onClick={() => setModal({ mode: 'touch' })}>+ 文件</button>          {clipboard && (
-            <button class="btn" title={`粘贴 ${clipboard.nodes.length} 项`} onClick={handlePaste} disabled={busy}>
-              粘贴
-            </button>
+          {!shareMode && (
+            <>
+              <button class="btn" title="新建文件夹" onClick={() => setModal({ mode: 'mkdir' })}>+ 文件夹</button>
+              <button class="btn" title="新建文件" onClick={() => setModal({ mode: 'touch' })}>+ 文件</button>
+              {clipboard && (
+                <button class="btn" title={`粘贴 ${clipboard.nodes.length} 项`} onClick={handlePaste} disabled={busy}>
+                  粘贴
+                </button>
+              )}
+            </>
           )}
           <span style={{ fontSize: '12px', color: 'var(--text-muted)', marginLeft: '4px' }}>
             {children.length} 项

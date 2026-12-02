@@ -1,7 +1,9 @@
 import type { Hono } from 'hono'
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'fs'
 import { extname, join, sep } from 'path'
-import type { ExternalPluginManifest } from '../types.js'
+import type { AuthConfig, ExternalPluginManifest } from '../types.js'
+import { createAuthMiddleware } from './auth.js'
+import { isInsideRealPath } from './path-safety.js'
 
 const PLUGIN_MIME: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8',
@@ -21,9 +23,11 @@ function isSafeRelAsset(rel: string): boolean {
 /** 扫描外部插件目录，收集所有合法的 manifest.json 声明。目录不存在时安全返回空数组。 */
 export function listExternalPlugins(pluginsDir?: string): ExternalPluginManifest[] {
   if (!pluginsDir || !existsSync(pluginsDir)) return []
+  let realRoot: string
   let entries: string[]
   try {
-    entries = readdirSync(pluginsDir).sort()
+    realRoot = realpathSync(pluginsDir)
+    entries = readdirSync(realRoot).sort()
   } catch {
     return []
   }
@@ -31,17 +35,22 @@ export function listExternalPlugins(pluginsDir?: string): ExternalPluginManifest
   const out: ExternalPluginManifest[] = []
   for (const dir of entries) {
     if (!SAFE_DIR_RE.test(dir) || dir.startsWith('.')) continue
-    const pluginRoot = join(pluginsDir, dir)
+    const pluginRoot = join(realRoot, dir)
+    let realPluginDir: string
     try {
       if (!statSync(pluginRoot).isDirectory()) continue
+      realPluginDir = realpathSync(pluginRoot)
+      if (!isInsideRealPath(realPluginDir, realRoot, false)) continue
     } catch {
       continue
     }
-    const manifestPath = join(pluginRoot, 'manifest.json')
+    const manifestPath = join(realPluginDir, 'manifest.json')
     if (!existsSync(manifestPath)) continue
 
     try {
-      const raw = JSON.parse(readFileSync(manifestPath, 'utf-8')) as Record<string, unknown>
+      const realManifest = realpathSync(manifestPath)
+      if (!isInsideRealPath(realManifest, realPluginDir, false)) continue
+      const raw = JSON.parse(readFileSync(realManifest, 'utf-8')) as Record<string, unknown>
       const id = typeof raw.id === 'string' ? raw.id.trim() : ''
       const name = typeof raw.name === 'string' ? raw.name.trim() : id
       const version = typeof raw.version === 'string' ? raw.version.trim() : undefined
@@ -51,29 +60,38 @@ export function listExternalPlugins(pluginsDir?: string): ExternalPluginManifest
         : []
 
       if (!id || !isSafeRelAsset(entry)) continue
-      const entryFile = join(pluginRoot, entry)
+      const entryFile = join(realPluginDir, entry)
       if (!existsSync(entryFile)) continue
-      const entryStat = statSync(entryFile)
+      const realEntry = realpathSync(entryFile)
+      if (!isInsideRealPath(realEntry, realPluginDir, false)) continue
+      const entryStat = statSync(realEntry)
       if (!entryStat.isFile()) continue
 
       const encDir = encodeURIComponent(dir)
       const encodeRel = (p: string) => p.split('/').map(encodeURIComponent).join('/')
       const versionTag = (filePath: string, preStat?: ReturnType<typeof statSync>) => {
         const st = preStat ?? statSync(filePath)
-        return Math.floor(st.mtimeMs)
+        return Math.floor(Number(st.mtimeMs))
+      }
+      const validStyles: string[] = []
+      for (const s of styles) {
+        const p = join(realPluginDir, s)
+        if (!existsSync(p)) continue
+        try {
+          const realStyle = realpathSync(p)
+          if (!isInsideRealPath(realStyle, realPluginDir, false)) continue
+          const st = statSync(realStyle)
+          if (!st.isFile()) continue
+          validStyles.push(`/plugins/${encDir}/${encodeRel(s)}?v=${versionTag(realStyle, st)}`)
+        } catch { /* skip */ }
       }
       out.push({
         id,
         name,
         version,
         dir,
-        entryUrl: `/plugins/${encDir}/${encodeRel(entry)}?v=${versionTag(entryFile, entryStat)}`,
-        styleUrls: styles
-          .filter((s) => {
-            const p = join(pluginRoot, s)
-            return existsSync(p) && statSync(p).isFile()
-          })
-          .map((s) => `/plugins/${encDir}/${encodeRel(s)}?v=${versionTag(join(pluginRoot, s))}`),
+        entryUrl: `/plugins/${encDir}/${encodeRel(entry)}?v=${versionTag(realEntry, entryStat)}`,
+        styleUrls: validStyles,
       })
     } catch {
       // 跳过损坏的 manifest，不影响其它插件和主程序启动
@@ -83,7 +101,13 @@ export function listExternalPlugins(pluginsDir?: string): ExternalPluginManifest
 }
 
 /** 注册外部插件清单 API（GET /api/plugins）与插件静态文件托管（GET /plugins/:dir/*）。 */
-export function registerPluginRoutes(app: Hono, pluginsDir?: string): void {
+export function registerPluginRoutes(app: Hono, pluginsDir?: string, authConfig: AuthConfig | null = null): void {
+  if (authConfig) {
+    const authMw = createAuthMiddleware(authConfig)
+    app.use('/api/plugins', authMw)
+    app.use('/plugins/*', authMw)
+  }
+
   app.get('/api/plugins', (c) => {
     c.header('Cache-Control', 'no-store')
     return c.json({ plugins: listExternalPlugins(pluginsDir) })

@@ -1,4 +1,4 @@
-import { useCallback, useRef } from 'preact/hooks'
+import { useCallback, useEffect, useRef } from 'preact/hooks'
 
 const LONG_PRESS_DELAY = 500   // ms
 const CANCEL_THRESHOLD = 10     // px — 超过此移动距离则取消
@@ -31,12 +31,14 @@ export function useLongPress<T>({ onLongPress, suppressClick = true }: LongPress
   const startYRef = useRef(0)
   const firedRef = useRef(false)
 
-  const clear = () => {
+  const clear = useCallback(() => {
     if (timerRef.current != null) {
       clearTimeout(timerRef.current)
       timerRef.current = null
     }
-  }
+  }, [])
+
+  useEffect(() => clear, [clear])
 
   return useCallback(
     (target: T): LongPressResult => ({

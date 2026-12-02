@@ -12,7 +12,7 @@ import {
 } from '../utils/mdHeadingFold.js'
 import MediaLightbox, { type MediaLightboxItem } from './MediaLightbox.js'
 
-mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'loose' })
+mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'strict' })
 
 interface Props {
   markdown: string
@@ -115,6 +115,17 @@ const MarkdownPreview: FunctionalComponent<Props> = ({ markdown, contentRef, cla
 
     const handleClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement
+
+      // 文档内相对 .md 链接跳转（事件委托替代内联 onclick，防止 JS 注入）
+      const navLink = target.closest('a[data-md-nav]') as HTMLAnchorElement | null
+      if (navLink && el.contains(navLink)) {
+        const navPath = navLink.dataset.mdNav
+        if (navPath) {
+          e.preventDefault()
+          window.dispatchEvent(new CustomEvent('navigate-file', { detail: { path: navPath } }))
+        }
+        return
+      }
 
       const foldBtn = target.closest('.md-fold-toggle')
       if (foldBtn && el.contains(foldBtn)) {

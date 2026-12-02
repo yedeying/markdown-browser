@@ -60,7 +60,7 @@ const SitePreview: FunctionalComponent<SitePreviewProps> = ({ dir, entry = 'inde
           src={src}
           title={title || `${dir} 网页预览`}
           data-testid="site-preview-frame"
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+          sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
           style={frameHeight ? { height: `${frameHeight}px` } : undefined}
           onLoad={(e) => {
             try {

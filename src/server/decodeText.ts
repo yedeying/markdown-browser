@@ -3,6 +3,10 @@
  * 顺序：BOM → 严格 UTF-8 → gb18030/gbk（若运行时支持）→ UTF-8 替换 → latin1。
  * 含大量 NUL 的内容仍返回字符串，由客户端 isBinaryContent 拦截。
  */
+
+/** 文本预览单文件最大字节数（20MB），防止百兆日志/未知二进制同步全量读盘 OOM */
+export const MAX_TEXT_PREVIEW_BYTES = 20 * 1024 * 1024
+
 export function decodeTextBuffer(buf: Buffer): string {
   if (buf.length === 0) return ''
 
@@ -14,12 +18,13 @@ export function decodeTextBuffer(buf: Buffer): string {
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
     return buf.subarray(2).toString('utf-16le')
   }
-  // UTF-16 BE BOM
+  // UTF-16 BE BOM：按偶数字节对交换，避免奇数长度末尾凭空多出一个 0x00 字节
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    const swapped = Buffer.alloc(buf.length - 2)
-    for (let i = 2; i + 1 < buf.length; i += 2) {
-      swapped[i - 2] = buf[i + 1]
-      swapped[i - 1] = buf[i]
+    const evenBytes = Math.floor((buf.length - 2) / 2) * 2
+    const swapped = Buffer.allocUnsafe(evenBytes)
+    for (let i = 0; i < evenBytes; i += 2) {
+      swapped[i] = buf[i + 3]
+      swapped[i + 1] = buf[i + 2]
     }
     return swapped.toString('utf-16le')
   }
@@ -31,7 +36,7 @@ export function decodeTextBuffer(buf: Buffer): string {
     // continue
   }
 
-  // 常见中文编码（Bun / 部分 Node 支持）
+  // 常见中文/东亚编码（Bun / 部分 Node 支持）
   for (const enc of ['gb18030', 'gbk', 'shift_jis', 'euc-jp', 'big5'] as const) {
     try {
       return new TextDecoder(enc, { fatal: true }).decode(buf)

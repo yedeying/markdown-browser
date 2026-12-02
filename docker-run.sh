@@ -42,9 +42,9 @@ docker build -t vmd:latest .
 echo -e "${YELLOW}🚀 启动 vmd 容器...${NC}"
 docker run --rm \
   -p "$PORT:8888" \
-  -v "$MARKDOWN_DIR:/markdown:ro" \
+  -v "$MARKDOWN_DIR:/workspace:ro" \
   -e TZ=Asia/Shanghai \
   --name vmd-server \
-  vmd:latest
+  vmd:latest /workspace --port 8888 --host 0.0.0.0
 
 echo -e "${GREEN}✓ vmd 服务已停止${NC}"

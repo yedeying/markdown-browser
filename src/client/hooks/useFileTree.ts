@@ -24,6 +24,8 @@ export function useFileTree(showHidden = false) {
   const inflightRef = useRef<Map<string, Promise<void>>>(new Map())
   /** 每路径世代：晚到的响应不得写回 tree（含与 refresh 并行） */
   const fetchGenRef = useRef<Map<string, number>>(new Map())
+  /** 全局刷新世代：showHidden 切换/全量 refresh 时递增，使所有在飞子目录请求全部失效 */
+  const epochRef = useRef(0)
   /** 已校验目录的最近一次 mtimeMs（供断线重连 / 切回前台增量补刷） */
   const dirMtimeRef = useRef<Map<string, number>>(new Map())
 
@@ -69,13 +71,15 @@ export function useFileTree(showHidden = false) {
 
     // 先抬世代，再启动 fetch：任何在飞的旧请求完成时都会被丢弃
     const gen = bumpGen(path)
+    const epoch = epochRef.current
 
-    const promise = (async () => {
+    let promise!: Promise<void>
+    promise = (async () => {
       const t0 = performance.now()
       clientPerfLog('loadChildren:start', { path: path || '(root)', force, gen })
       try {
         const children = await fetchLevel(path)
-        if (fetchGenRef.current.get(path) !== gen) {
+        if (epochRef.current !== epoch || fetchGenRef.current.get(path) !== gen) {
           clientPerfLog('loadChildren:stale', { path: path || '(root)', gen })
           return
         }
@@ -92,7 +96,7 @@ export function useFileTree(showHidden = false) {
           children: children.length,
         })
       } catch (e) {
-        if (fetchGenRef.current.get(path) !== gen) return
+        if (epochRef.current !== epoch || fetchGenRef.current.get(path) !== gen) return
         // 保留已有结构，但记录错误：调用方（文件夹视图）据此显示错误与重试入口
         setChildErrors(prev => ({ ...prev, [path]: String(e) }))
         clientPerfLog('loadChildren:error', { path: path || '(root)', error: String(e) })
@@ -137,22 +141,24 @@ export function useFileTree(showHidden = false) {
       await loadChildren(reloadPath, true)
       return
     }
+    const epoch = ++epochRef.current
     const gen = bumpGen('')
-    const rootPromise = (async () => {
+    let rootPromise!: Promise<void>
+    rootPromise = (async () => {
       try {
         setLoading(true)
         const root = await fetchLevel('')
-        if (fetchGenRef.current.get('') !== gen) return
+        if (epochRef.current !== epoch || fetchGenRef.current.get('') !== gen) return
         // 全量根刷新：不保留旧子树（showHidden 切换等）
         setTree(root)
         loadedRef.current = new Set([''])
         setChildErrors({})
         setError(null)
       } catch (e) {
-        if (fetchGenRef.current.get('') !== gen) return
+        if (epochRef.current !== epoch || fetchGenRef.current.get('') !== gen) return
         setError(String(e))
       } finally {
-        if (fetchGenRef.current.get('') === gen) setLoading(false)
+        if (epochRef.current === epoch && fetchGenRef.current.get('') === gen) setLoading(false)
         if (inflightRef.current.get('') === rootPromise) {
           inflightRef.current.delete('')
         }
@@ -183,6 +189,7 @@ export function useFileTree(showHidden = false) {
 
     const fetched = new Map<string, FileNode[]>()
     const gens = new Map<string, number>()
+    const epoch = epochRef.current
 
     await Promise.all(
       missing.map(async (dir) => {
@@ -193,14 +200,15 @@ export function useFileTree(showHidden = false) {
         }
         const gen = bumpGen(dir)
         gens.set(dir, gen)
-        const p = (async () => {
+        let p!: Promise<void>
+        p = (async () => {
           try {
             const children = await fetchLevel(dir)
-            if (fetchGenRef.current.get(dir) === gen) {
+            if (epochRef.current === epoch && fetchGenRef.current.get(dir) === gen) {
               fetched.set(dir, children)
             }
           } catch (e) {
-            if (fetchGenRef.current.get(dir) === gen) {
+            if (epochRef.current === epoch && fetchGenRef.current.get(dir) === gen) {
               setChildErrors((prev) => ({ ...prev, [dir]: String(e) }))
             }
           } finally {
@@ -214,7 +222,7 @@ export function useFileTree(showHidden = false) {
       }),
     )
 
-    if (fetched.size === 0) return
+    if (fetched.size === 0 || epochRef.current !== epoch) return
     setTree((prev) => {
       let next = prev
       for (const dir of dirs) {

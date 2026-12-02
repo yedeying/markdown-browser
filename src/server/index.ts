@@ -12,6 +12,7 @@ import { treeCache } from './tree-cache.js'
 import { stripVmdRuntimeScripts } from './runtime-html.js'
 import { resolveMasonryRecurseDepth } from './masonry-config.js'
 import { registerPluginRoutes } from './plugins.js'
+import { resolveExistingInside, safeInlineJson } from './path-safety.js'
 
 async function findAvailablePort(startPort: number, host = '0.0.0.0'): Promise<number> {
   const maxPort = Math.max(startPort + 100, 9000)
@@ -52,13 +53,13 @@ function renderMultiIndex(distPath: string, payload: {
     let html = stripVmdRuntimeScripts(readFileSync(indexPath, 'utf-8'))
     const vars: string[] = [
       `window.__VMD_MODE__="multi"`,
-      `window.__VMD_MOUNTS__=${JSON.stringify(payload.mounts)}`,
-      `window.__VMD_MASONRY_RECURSE_DEPTH__=${JSON.stringify(resolveMasonryRecurseDepth())}`,
+      `window.__VMD_MOUNTS__=${safeInlineJson(payload.mounts)}`,
+      `window.__VMD_MASONRY_RECURSE_DEPTH__=${safeInlineJson(resolveMasonryRecurseDepth())}`,
     ]
     if (payload.mountAlias) {
-      vars.push(`window.__VMD_CURRENT_MOUNT__=${JSON.stringify(payload.mountAlias)}`)
+      vars.push(`window.__VMD_CURRENT_MOUNT__=${safeInlineJson(payload.mountAlias)}`)
       const m = payload.mounts.find(x => x.alias === payload.mountAlias)
-      if (m) vars.push(`window.__VMD_DIR_NAME__=${JSON.stringify(m.name)}`)
+      if (m) vars.push(`window.__VMD_DIR_NAME__=${safeInlineJson(m.name)}`)
     }
     const script = `<script>${vars.join(';')};</script>`
     return html.replace('</head>', `${script}\n</head>`)
@@ -68,7 +69,7 @@ function renderMultiIndex(distPath: string, payload: {
 }
 
 export async function startServer(config: ServerConfig) {
-  const port = await findAvailablePort(config.port)
+  const port = await findAvailablePort(config.port, config.host)
 
   // 访问密码（全局）
   let authConfig: AuthConfig | null = null
@@ -99,7 +100,8 @@ export async function startServer(config: ServerConfig) {
   // 单文件模式没有挂载语义，不注册。
   let fetchHandler = router.app.fetch
   const parent = new Hono()
-  registerPluginRoutes(parent, config.pluginsDir)
+  parent.get('/healthz', (c) => c.json({ ok: true }))
+  registerPluginRoutes(parent, config.pluginsDir, authConfig)
   if (config.mode === 'dir') {
     createAdminRoutes(parent, {
       mode: 'dir',
@@ -158,8 +160,11 @@ async function startMultiServer(config: ServerConfig, authConfig: AuthConfig | n
     }
     const m = mountManager.get(alias)
     if (!m) return
-    // 每个 mount 独立路由（内部访问密码与根级共享：如果设置了访问密码，则子 app 也复用）
-    const router = createDirRouter(m.path, config.distPath, authConfig)
+    // 每个 mount 独立路由（复用访问密码，透传只读与挂载前缀供分享链接构造）
+    const router = createDirRouter(m.path, config.distPath, authConfig, {
+      readonly: !!m.readonly,
+      mountPrefix: `/m/${m.alias}`,
+    })
     instances.set(alias, { alias, router })
   }
 
@@ -194,7 +199,7 @@ async function startMultiServer(config: ServerConfig, authConfig: AuthConfig | n
     c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
     c.header('Access-Control-Allow-Headers', 'Content-Type')
   })
-  app.options('*', (c) => c.text('', 204))
+  app.options('*', (c) => c.body(null, 204))
 
   // 认证（访问密码）路由
   if (authConfig) {
@@ -202,13 +207,23 @@ async function startMultiServer(config: ServerConfig, authConfig: AuthConfig | n
     createAuthRoutes(app, authConfig)
     // 访问密码白名单：
     // - 公共挂载列表（landing 页需要；即使未登录也能看见挂载点名，但点进去会被拦截）
-    // - 挂载点管理状态（供前端判断是否有管理能力）
+    // - 挂载点管理状态（未登录仅返回脱敏 mode，不暴露宿主机绝对路径）
+    // - 挂载点下的免登录分享链路（/m/<alias>/share/...，由子 app ShareStore 校验 token）
     app.use('*', async (c, next) => {
       const p = c.req.path
-      if (p === '/api/mounts' || p === '/api/admin/status') return next()
+      if (
+        p === '/api/mounts' ||
+        p === '/api/admin/status' ||
+        /^\/m\/[^/]+\/share(\/|$)/.test(p)
+      ) {
+        return next()
+      }
       return createAuthMiddleware(authConfig!)(c, next)
     })
   }
+
+  // 公共健康探针（免认证，供 Docker HEALTHCHECK / 反向代理使用）
+  app.get('/healthz', (c) => c.json({ ok: true }))
 
   // 公共挂载点列表
   app.get('/api/mounts', (c) => {
@@ -304,12 +319,15 @@ async function startMultiServer(config: ServerConfig, authConfig: AuthConfig | n
       '.ico': 'image/x-icon',
     }
 
-    // 非 html 静态资源直接返回
-    if (ext && ext !== '.html' && existsSync(filePath)) {
+    // 非 html 静态资源直接返回（校验 distPath 真实路径边界）
+    if (ext && ext !== '.html') {
       try {
-        const content = readFileSync(filePath)
-        c.header('Content-Type', mimeTypes[ext] || 'application/octet-stream')
-        return c.body(content)
+        const safeStatic = resolveExistingInside(config.distPath, p.replace(/^\/+/, ''), { allowSelf: false })
+        if (existsSync(safeStatic)) {
+          const content = readFileSync(safeStatic)
+          c.header('Content-Type', mimeTypes[ext] || 'application/octet-stream')
+          return c.body(content)
+        }
       } catch { /* fallthrough */ }
     }
 

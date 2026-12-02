@@ -200,25 +200,36 @@ class UploadManager {
     }
   }
 
+  private conflictChain: Promise<void> = Promise.resolve()
+
   private async resolveConflict(path: string): Promise<ConflictDecision> {
-    if (this.applyAllAction === 'skip') return { action: 'skip' }
-    if (this.applyAllAction === 'overwrite') return { action: 'overwrite' }
-    if (this.applyAllAction === 'rename') {
-      const renameTo = suggestRename(path, p => this.knownPaths.has(p))
-      this.knownPaths.add(renameTo)
-      return { action: 'rename', renameTo }
+    // 串行化冲突询问：避免并发上传同时撞 EXISTS 时覆盖彼此的弹窗 resolve 导致队列死锁
+    const prev = this.conflictChain
+    let release!: () => void
+    this.conflictChain = new Promise<void>((r) => { release = r })
+    await prev
+    try {
+      if (this.applyAllAction === 'skip') return { action: 'skip' }
+      if (this.applyAllAction === 'overwrite') return { action: 'overwrite' }
+      if (this.applyAllAction === 'rename') {
+        const renameTo = suggestRename(path, p => this.knownPaths.has(p))
+        this.knownPaths.add(renameTo)
+        return { action: 'rename', renameTo }
+      }
+      if (!this.conflictHandler) return { action: 'skip' }
+      const fileName = path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path
+      const decision = await this.conflictHandler({ path, fileName })
+      if (decision.applyAll) this.applyAllAction = decision.action
+      if (decision.action === 'rename') {
+        const renameTo = decision.renameTo
+          || suggestRename(path, p => this.knownPaths.has(p))
+        this.knownPaths.add(renameTo)
+        return { ...decision, renameTo }
+      }
+      return decision
+    } finally {
+      release()
     }
-    if (!this.conflictHandler) return { action: 'skip' }
-    const fileName = path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path
-    const decision = await this.conflictHandler({ path, fileName })
-    if (decision.applyAll) this.applyAllAction = decision.action
-    if (decision.action === 'rename') {
-      const renameTo = decision.renameTo
-        || suggestRename(path, p => this.knownPaths.has(p))
-      this.knownPaths.add(renameTo)
-      return { ...decision, renameTo }
-    }
-    return decision
   }
 
   private async runTask(id: string): Promise<void> {
@@ -247,6 +258,10 @@ class UploadManager {
           }
           const res = await fsApi.upload(path, buf, { overwrite, signal: ctrl.signal })
           if (!res.ok) {
+            if (ctrl.signal.aborted) {
+              this.patch(id, { status: 'cancelled' })
+              return 'fail'
+            }
             if (res.code === 'EXISTS' || /已存在/.test(res.error)) {
               return 'exists'
             }

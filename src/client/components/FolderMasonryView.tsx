@@ -31,16 +31,19 @@ import { usePref } from '../hooks/usePref.js'
 /** 后台解码并发：不依赖视口交叉（preload 区被 overflow 裁剪，IO 永远不触发） */
 const masonryImagePreloadPool = createAsyncPool(20)
 
-/** 点播放时中止进行中的缩略图解码，把带宽让给视频 */
-const liveDecodeImgs = new Set<HTMLImageElement>()
+interface LiveDecodeHandle {
+  img: HTMLImageElement
+  abort: () => void
+}
+
+/** 点播放时中止进行中的缩略图解码，把带宽让给视频（同时 settle Promise 以确保释放并发池槽位） */
+const liveDecodes = new Set<LiveDecodeHandle>()
 
 function beginPreviewBandwidthPriority(): void {
-  for (const img of liveDecodeImgs) {
-    img.onload = null
-    img.onerror = null
-    img.src = ''
+  for (const handle of Array.from(liveDecodes)) {
+    handle.abort()
   }
-  liveDecodeImgs.clear()
+  liveDecodes.clear()
   masonryImagePreloadPool.pause()
 }
 
@@ -122,6 +125,7 @@ const MasonryPreload: FunctionalComponent<{
     const src = masonryAssetUrl(node.path, imageQuality, thumbWidth)
     let cancelled = false
     const img = new Image()
+    let abortDecode: (() => void) | null = null
 
     void (async () => {
       await masonryImagePreloadPool.acquire(eager)
@@ -129,11 +133,28 @@ const MasonryPreload: FunctionalComponent<{
         masonryImagePreloadPool.release()
         return
       }
-      liveDecodeImgs.add(img)
+      let handle: LiveDecodeHandle | null = null
       try {
         await new Promise<void>((resolve, reject) => {
-          img.onload = () => resolve()
-          img.onerror = () => reject(new Error('decode failed'))
+          let settled = false
+          const finish = (err?: Error) => {
+            if (settled) return
+            settled = true
+            img.onload = null
+            img.onerror = null
+            if (err) reject(err)
+            else resolve()
+          }
+          abortDecode = () => {
+            img.onload = null
+            img.onerror = null
+            img.src = ''
+            finish(new Error('decode aborted'))
+          }
+          handle = { img, abort: abortDecode }
+          liveDecodes.add(handle)
+          img.onload = () => finish()
+          img.onerror = () => finish(new Error('decode failed'))
           img.src = src
         })
         if (cancelled) return
@@ -141,21 +162,25 @@ const MasonryPreload: FunctionalComponent<{
           onAspectRatioRef.current(node.path, img.naturalWidth / img.naturalHeight)
         } else onLoadErrorRef.current(node.path)
       } catch {
-        // 预览抢带宽会把 src 清空；cleanup 也会。这两种都不是加载失败
+        // 预览抢带宽或组件卸载会中止解码，不属于加载失败
         if (cancelled || !img.src) return
         onLoadErrorRef.current(node.path)
       } finally {
-        liveDecodeImgs.delete(img)
+        if (handle) liveDecodes.delete(handle)
+        abortDecode = null
         masonryImagePreloadPool.release()
       }
     })()
 
     return () => {
       cancelled = true
-      img.onload = null
-      img.onerror = null
-      img.src = ''
-      liveDecodeImgs.delete(img)
+      if (abortDecode) {
+        abortDecode()
+      } else {
+        img.onload = null
+        img.onerror = null
+        img.src = ''
+      }
     }
   }, [isImage, node.path, thumbWidth, eager, bgGen, imageQuality])
 
@@ -726,9 +751,12 @@ const FolderMasonryView: FunctionalComponent<Props> = ({
     setFailed((prev) => (prev[path] ? prev : { ...prev, [path]: true }))
   }
 
+  const activePreviewPathRef = useRef<string | null>(null)
+
   const handlePreviewStart = (path: string): boolean => {
     const ok = videoSessionRef.current?.tryAcquirePreview(path) ?? false
     if (!ok) return false
+    activePreviewPathRef.current = path
     beginPreviewBandwidthPriority()
     setBgGen((g) => g + 1)
     setActivePreviewPath(path)
@@ -743,13 +771,9 @@ const FolderMasonryView: FunctionalComponent<Props> = ({
 
   const handlePreviewEnd = (path: string) => {
     videoSessionRef.current?.releasePreview(path)
-    let shouldResume = false
-    setActivePreviewPath((prev) => {
-      if (prev !== path) return prev
-      shouldResume = true
-      return null
-    })
-    if (shouldResume) {
+    if (activePreviewPathRef.current === path) {
+      activePreviewPathRef.current = null
+      setActivePreviewPath(null)
       endPreviewBandwidthPriority()
       setBgGen((g) => g + 1)
     }

@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef } from 'preact/hooks'
 import { apiFetch } from '../utils/fsApi.js'
 import { getFileType } from '../utils/fileType.js'
+import { pluginRegistry } from '../plugins/registry.js'
 import { clientPerfLog, clientPerfTimed } from '../utils/perfLog.js'
 
 export function useFileContent() {
@@ -47,9 +48,9 @@ export function useFileContent() {
       setError(null)
     }
 
-    // 图片/视频/PDF 等二进制类型不走文本内容拉取
+    // 媒体/PDF/外部二进制插件（requiresContent === false）跳过文本内容拉取
     const ft = getFileType(path)
-    if (ft === 'image' || ft === 'video' || ft === 'pdf') {
+    if (ft === 'image' || ft === 'video' || ft === 'pdf' || !pluginRegistry.requiresContentForPath(path)) {
       if (gen !== loadGenRef.current) return false
       if (silent && loadedPathRef.current === path) return false
       setContent('')

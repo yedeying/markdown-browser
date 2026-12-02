@@ -1,6 +1,6 @@
 {
   "name": "vmd",
-  "version": "2.7.0",
+  "version": "2.13.0",
   "description": "Markdown preview tool with directory browser and live editing",
   "type": "module",
   "scripts": {
@@ -9,6 +9,7 @@
     "build:server": "bun build src/cli.ts --outdir dist --target bun --external heic-decode --external libheif-js",
     "build": "vite build && bun build src/cli.ts --outdir dist --target bun --external heic-decode --external libheif-js",
     "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:e2e": "playwright test"
   },
@@ -26,6 +27,7 @@
     "@codemirror/view": "^6.34.0",
     "@fontsource/ibm-plex-sans": "^5.3.0",
     "@fontsource/jetbrains-mono": "^5.3.0",
+    "dompurify": "^3.3.3",
     "fflate": "^0.8.3",
     "heic-decode": "^2.1.0",
     "highlight.js": "^11.10.0",
@@ -43,7 +45,6 @@
     "@preact/preset-vite": "^2.8.0",
     "@types/node": "^22.0.0",
     "happy-dom": "^20.11.8",
-    "playwright": "^1.58.2",
     "typescript": "^5.6.0",
     "vite": "^5.4.0"
   }

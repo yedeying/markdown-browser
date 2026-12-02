@@ -1,9 +1,10 @@
 import { useState, useEffect, useImperativeHandle, useRef, useCallback } from 'preact/hooks'
-import type { Ref } from 'preact'
+import type { JSX, Ref } from 'preact'
 import { forwardRef } from 'preact/compat'
 import type { FileNode, SearchResult } from '../../types.js'
 import Icon from './ui/Icon.js'
 import { getFileIconName } from '../utils/nodeIcon.js'
+import { findNodeByPath } from '../utils/treeNode.js'
 import {
   flattenVisibleTree,
   isFolderViewMounted,
@@ -59,17 +60,6 @@ interface FileTreeProps {
   /** 根注入：实时高亮路径（子树只读） */
   cursorPath?: string | null
   onMoveCursor?: (path: string) => void
-}
-
-function findNodeByPath(nodes: FileNode[], path: string): FileNode | null {
-  for (const n of nodes) {
-    if (n.path === path) return n
-    if (n.children) {
-      const hit = findNodeByPath(n.children, path)
-      if (hit) return hit
-    }
-  }
-  return null
 }
 
 function isSpaceKey(e: KeyboardEvent): boolean {

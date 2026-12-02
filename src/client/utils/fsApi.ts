@@ -97,12 +97,13 @@ export function assetUrl(
   return url.includes('?') ? `${url}&${q}` : `${url}?${q}`
 }
 
-/** 生成文件夹静态站点 URL（兼容多挂载 /m/<alias> 前缀，按段编码目录与入口文件名） */
+/** 生成文件夹静态站点 URL（兼容分享 /share/<token> 与多挂载 /m/<alias> 前缀，按段编码目录与入口文件名） */
 export function siteUrl(dir: string, entry = 'index.html'): string {
   const encodeSegs = (p: string) =>
     p.replace(/\\/g, '/').split('/').filter(Boolean).map(encodeURIComponent).join('/')
   const parts = [encodeSegs(dir), encodeSegs(entry)].filter(Boolean).join('/')
-  return `${getMountPrefix()}/site/${parts}`
+  const prefix = getSharePrefix() || getMountPrefix()
+  return `${prefix}/site/${parts}`
 }
 
 function isHeicPath(path: string): boolean {
@@ -293,7 +294,7 @@ export const fsApi = {
           'X-Vmd-Upload-Path': encodeURIComponent(path),
           ...(opts?.overwrite ? { 'X-Vmd-Upload-Overwrite': '1' } : {}),
         },
-        body,
+        body: body as BodyInit,
         signal: opts?.signal,
       })
       return await res.json() as FsResult<{ path: string }> & { code?: string }
@@ -329,7 +330,7 @@ export const fsApi = {
     try {
       const res = await apiFetch(
         `/api/fs/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${index}`,
-        { method: 'PUT', body, signal },
+        { method: 'PUT', body: body as BodyInit, signal },
       )
       return await res.json() as FsResult<{ index: number; received: number }>
     } catch (e) {

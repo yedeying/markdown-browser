@@ -29,10 +29,29 @@ export class PluginRegistry {
     return () => this.listeners.delete(fn)
   }
 
-  register(plugin: VmdPlugin<any>): void {
-    const idx = this.plugins.findIndex((p) => p.id === plugin.id)
-    if (idx >= 0) this.plugins[idx] = plugin
-    else this.plugins.push(plugin)
+  register(plugin: VmdPlugin<any>, opts?: { external?: boolean }): void {
+    if (!plugin || typeof plugin.id !== 'string' || !plugin.id.trim()) return
+    if (plugin.target !== 'file' && plugin.target !== 'folder') return
+    if (typeof plugin.matchPath !== 'function') return
+
+    // 禁止外部插件以相同 ID 静默劫持内置插件
+    if (opts?.external && plugin.id.startsWith('builtin.')) {
+      console.warn(`[vmd:plugin] Refused external plugin attempting to override builtin id "${plugin.id}"`)
+      return
+    }
+
+    const safePriority = Number.isFinite(plugin.priority) ? plugin.priority : 0
+    const normalized: VmdPlugin<any> = safePriority === plugin.priority
+      ? plugin
+      : { ...plugin, priority: safePriority }
+
+    const idx = this.plugins.findIndex((p) => p.id === normalized.id)
+    if (idx >= 0) {
+      if (opts?.external && this.plugins[idx].id.startsWith('builtin.')) return
+      this.plugins[idx] = normalized
+    } else {
+      this.plugins.push(normalized)
+    }
     this.plugins.sort((a, b) => b.priority - a.priority)
     this.notify()
   }
@@ -51,26 +70,39 @@ export class PluginRegistry {
     return this.plugins.find((p) => p.id === id)
   }
 
+  private safeMatchPath(plugin: VmdPlugin<any>, ctx: MatchPathContext): boolean {
+    try {
+      return Boolean(plugin.matchPath(ctx))
+    } catch (err) {
+      console.error(`[vmd:plugin] ${plugin.id} matchPath failed:`, err)
+      return false
+    }
+  }
+
   /** 阶段 1：按路径初筛文件插件（零 IO，供文件树图标与是否读取正文使用） */
   matchFileByPath(path: string): VmdPlugin<any> | null {
     const name = path.split('/').pop() ?? path
     const ctx: MatchPathContext = { path, name, ext: extractExt(name), isFolder: false }
     for (const plugin of this.plugins) {
       if (plugin.target !== 'file') continue
-      if (plugin.matchPath(ctx)) return plugin
+      if (this.safeMatchPath(plugin, ctx)) return plugin
     }
     return null
   }
 
-  /** 是否存在任意命中该路径且不要求文本内容的媒体类插件 */
+  /**
+   * 判断该路径是否需要走 /api/file/* 拉取文本正文：
+   * - 按优先级检查命中的确定性插件（无 sniffAndParse）；若命中 requiresContent=false 返回 false。
+   * - 若先命中宽泛 sniffAndParse 插件，仅当下面没有 requiresContent=false 媒体插件时才需要拉文本。
+   */
   requiresContentForPath(path: string): boolean {
     const name = path.split('/').pop() ?? path
     const ctx: MatchPathContext = { path, name, ext: extractExt(name), isFolder: false }
     for (const plugin of this.plugins) {
       if (plugin.target !== 'file') continue
-      if (!plugin.matchPath(ctx)) continue
+      if (!this.safeMatchPath(plugin, ctx)) continue
       if (plugin.requiresContent === false) return false
-      return true
+      if (!plugin.sniffAndParse) return true
     }
     return true
   }
@@ -82,7 +114,7 @@ export class PluginRegistry {
 
     for (const plugin of this.plugins) {
       if (plugin.target !== 'file') continue
-      if (!plugin.matchPath(pathCtx)) continue
+      if (!this.safeMatchPath(plugin, pathCtx)) continue
 
       if (plugin.sniffAndParse) {
         if (content === null) continue
@@ -114,11 +146,7 @@ export class PluginRegistry {
     }
     for (const plugin of this.plugins) {
       if (plugin.target !== 'folder') continue
-      try {
-        if (plugin.matchPath(ctx)) return plugin
-      } catch (err) {
-        console.error(`[vmd:plugin] ${plugin.id} matchPath failed:`, err)
-      }
+      if (this.safeMatchPath(plugin, ctx)) return plugin
     }
     return null
   }

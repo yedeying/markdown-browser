@@ -1,16 +1,8 @@
 import type { FileNode } from '../../types.js'
 import { isHiddenPath } from './hiddenFiles.js'
+import { findNodeByPath } from './treeNode.js'
 
-export function findNodeByPath(nodes: FileNode[], path: string): FileNode | null {
-  for (const n of nodes) {
-    if (n.path === path) return n
-    if (n.children) {
-      const hit = findNodeByPath(n.children, path)
-      if (hit) return hit
-    }
-  }
-  return null
-}
+export { findNodeByPath }
 
 /**
  * tree 更新后同步列栈：刷新各列节点引用，已删除路径截断。

@@ -14,12 +14,13 @@ import MountLanding from './components/MountLanding.js'
 import AdminPanel from './components/AdminPanel.js'
 import MountSelector from './components/MountSelector.js'
 import SettingsDialog from './components/SettingsDialog.js'
-import { watchUrl, fetchPathStat, syncWatchedDirs } from './utils/fsApi.js'
+import { watchUrl, fetchPathStat, syncWatchedDirs, getSharePrefix } from './utils/fsApi.js'
 import { revealHiddenForPath, isHiddenPath } from './utils/hiddenFiles.js'
 import { getPref, getShowHidden, setPref, setShowHidden, subscribePref } from './utils/prefs.js'
 import type { FileNode, WatchEvent } from '../types.js'
 import type { ClipboardState } from './components/FolderView.js'
 import { clientPerfLog } from './utils/perfLog.js'
+import { findNodeByPath } from './utils/treeNode.js'
 
 // 模式由服务端注入（'dir' | 'single' | 'multi'）
 declare global {
@@ -32,18 +33,6 @@ declare global {
     __VMD_MOUNTS__?: Array<{ alias: string; name: string }>
     __VMD_CURRENT_MOUNT__?: string
   }
-}
-
-/** 在 tree 中按 path 查找 FileNode */
-function findNodeByPath(nodes: FileNode[], path: string): FileNode | null {
-  for (const node of nodes) {
-    if (node.path === path) return node
-    if (node.type === 'folder' && node.children) {
-      const found = findNodeByPath(node.children, path)
-      if (found) return found
-    }
-  }
-  return null
 }
 
 /** URL 路径是否看起来像文件（末段含扩展名且不以 / 结尾），用于直链乐观并行拉取 */
@@ -142,7 +131,7 @@ const MultiModeApp: FunctionalComponent<MultiProps> = ({ theme, onThemeToggle })
     }
     // 挂载点内部文件路径（去掉 /m/alias 前缀）
     window.__VMD_DIR_NAME__ = m.name
-    return <DirModeApp theme={theme} onThemeToggle={onThemeToggle} mountAlias={route.alias} />
+    return <DirModeApp key={route.alias} theme={theme} onThemeToggle={onThemeToggle} mountAlias={route.alias} />
   }
 
   // landing
@@ -183,9 +172,15 @@ interface DirModeProps {
 }
 
 const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, mountAlias }) => {
-  // 多挂载模式：URL 前缀 /m/alias（须先算出来，供首屏隐藏直链引导）
-  const urlPrefix = mountAlias ? `/m/${mountAlias}` : ''
-  const buildUrl = (p: string) => `${urlPrefix}${p ? `/${p}` : '/'}`
+  // 多挂载模式（/m/alias）或分享模式（/share/<token>）：URL 前缀须保留，避免 pushState 抹掉前缀
+  const sharePrefix = getSharePrefix()
+  const urlPrefix = sharePrefix || (mountAlias ? `/m/${mountAlias}` : '')
+  const encodeUrlPath = (p: string) =>
+    p.split('/').filter(Boolean).map(encodeURIComponent).join('/')
+  const buildUrl = (p: string) => {
+    const encoded = p ? encodeUrlPath(p) : ''
+    return `${urlPrefix}${encoded ? `/${encoded}` : '/'}`
+  }
   const stripPrefix = (pathname: string) => {
     let raw = pathname
     if (urlPrefix && raw.startsWith(urlPrefix)) {

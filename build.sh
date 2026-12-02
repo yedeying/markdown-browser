@@ -27,7 +27,7 @@ echo "  ✓ dist/client/ 已生成"
 # Step 2: 后端构建
 echo ""
 echo "[2/4] 构建后端 (bun build)..."
-"$BUN" build src/cli.ts --outdir dist --target bun
+"$BUN" build src/cli.ts --outdir dist --target bun --external heic-decode --external libheif-js
 echo "  ✓ dist/cli.js 已生成"
 
 # Step 3: Docker 镜像构建（使用 Dockerfile.local）

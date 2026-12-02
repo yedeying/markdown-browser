@@ -15,6 +15,19 @@ function injectPluginStylesheet(id: string, href: string): void {
   document.head.appendChild(link)
 }
 
+function isValidExternalPlugin(plugin: unknown): plugin is VmdPlugin<any> {
+  if (!plugin || typeof plugin !== 'object') return false
+  const p = plugin as Record<string, unknown>
+  return (
+    typeof p.id === 'string' &&
+    p.id.trim().length > 0 &&
+    !p.id.startsWith('builtin.') &&
+    (p.target === 'file' || p.target === 'folder') &&
+    typeof p.matchPath === 'function' &&
+    (p.priority === undefined || Number.isFinite(p.priority))
+  )
+}
+
 /**
  * 从服务端 GET /api/plugins 发现并加载外部运行时插件。
  * 单个插件失败不会影响其它插件和主应用启动。
@@ -42,10 +55,12 @@ export async function loadExternalPlugins(): Promise<void> {
         const mod = await import(/* @vite-ignore */ manifest.entryUrl)
         const exported = mod?.default ?? mod?.plugin
         const resolved = typeof exported === 'function' ? exported(sdk) : exported
-        const list: VmdPlugin<any>[] = Array.isArray(resolved) ? resolved : resolved ? [resolved] : []
+        const list: unknown[] = Array.isArray(resolved) ? resolved : resolved ? [resolved] : []
         for (const plugin of list) {
-          if (plugin && typeof plugin.id === 'string' && typeof plugin.matchPath === 'function') {
-            pluginRegistry.register(plugin)
+          if (isValidExternalPlugin(plugin)) {
+            pluginRegistry.register(plugin, { external: true })
+          } else {
+            console.warn(`[vmd:plugins] Ignored invalid plugin export from "${manifest.id}"`)
           }
         }
         loadedPluginIds.add(manifest.id)

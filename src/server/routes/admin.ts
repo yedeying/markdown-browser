@@ -15,7 +15,7 @@ import { existsSync, realpathSync, statSync } from 'fs'
 import { basename, join, resolve } from 'path'
 import type { AdminSettings, AuthConfig, MountConfig, StartupMode } from '../../types.js'
 import { MountManager } from '../mount-manager.js'
-import { createAuthMiddleware } from '../auth.js'
+import { createAuthMiddleware, isAuthenticatedRequest, sameOriginWriteGuard } from '../auth.js'
 import { readStartupConfig, readStartupConfigState } from '../startup-mode.js'
 import { CONFIG_FILENAME } from '../reserved-files.js'
 import { validateMountDirectory } from '../mount-config.js'
@@ -67,30 +67,31 @@ export function createAdminRoutes(
   target: AdminTarget,
   authConfig: AuthConfig | null,
 ) {
+  // 防跨站 CSRF 写操作
+  app.use('/api/admin/*', sameOriginWriteGuard)
+
   // dir 模式的父 app 没有全局鉴权中间件，这里必须自己守住：
   // 启动设置能改写下一次启动的根目录，不能对未登录客户端开放。
   if (target.mode === 'dir' && authConfig) {
     app.use('/api/admin/*', createAuthMiddleware(authConfig))
   }
 
-  // 没有访问密码时，用"仅本机"兜底。这一组接口能改写下一次启动的根目录，
-  // 而默认绑定是 0.0.0.0，同一个 app 还服务匿名分享页 —— 不设门槛就等于
-  // 把它交给整个局域网。范围刻意收窄，避免改变已有行为：
-  //   - dir 模式整组都是本次新增的暴露面，可以整体收紧
-  //   - multi 模式只收紧新增的 mount-mode 写入，沿用已久的挂载点 CRUD 不动
+  // 没有访问密码时，所有管理接口（含 multi 模式挂载点 CRUD）统一限制仅本机访问，
+  // 避免 0.0.0.0 暴露下被局域网任意挂载宿主机目录或修改启动根目录。
   if (!authConfig) {
-    if (target.mode === 'dir') app.use('/api/admin/*', localOnly)
-    else app.use('/api/admin/mount-mode', localOnly)
+    app.use('/api/admin/*', localOnly)
   }
 
   app.get('/api/admin/status', (c) => {
     const s = readSettings(target)
+    // 启用密码保护且尚未登录时，不暴露宿主机绝对路径（workspace / configPath）
+    const authed = !authConfig || isAuthenticatedRequest(c, authConfig)
     return c.json({
       enabled: true,
       requiresLogin: !!authConfig,
       mode: s.mode,
-      workspace: s.mode === 'multi' ? s.root : undefined,
-      configPath: s.configPath,
+      workspace: authed && s.mode === 'multi' ? s.root : undefined,
+      configPath: authed ? s.configPath : undefined,
     })
   })
 

@@ -261,7 +261,7 @@ test('share search never surfaces the reserved config file', async () => {
   expect(paths).not.toContain(CONFIG)
 })
 
-test('ordinary share reads and writes still work', async () => {
+test('ordinary share reads work and anonymous share writes are strictly read-only', async () => {
   const token = await createFolderShare()
   const read = await app.request(`/share/${token}/api/file/README.md`)
   expect(read.status).toBe(200)
@@ -271,8 +271,36 @@ test('ordinary share reads and writes still work', async () => {
     method: 'POST',
     body: '# from share\n',
   })
-  expect(write.status).toBe(200)
-  expect(readFileSync(join(base, 'shared.md'), 'utf-8')).toBe('# from share\n')
+  expect(write.status).toBe(403)
+  expect(existsSync(join(base, 'shared.md'))).toBe(false)
+
+  const touch = await app.request(`/share/${token}/api/touch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: 'created.md' }),
+  })
+  expect(touch.status).toBe(403)
+  expect(existsSync(join(base, 'created.md'))).toBe(false)
+})
+
+test('reserved .vmd-upload and .vmd-plugins directories are blocked across file APIs', async () => {
+  const saveUploadMeta = await app.request('/api/save/.vmd-upload/abc/meta.json', {
+    method: 'POST',
+    body: '{"path":"../pwn.txt"}',
+  })
+  expect(saveUploadMeta.status).toBe(403)
+
+  const savePlugin = await app.request('/api/save/.vmd-plugins/evil/index.js', {
+    method: 'POST',
+    body: 'alert(1)',
+  })
+  expect(savePlugin.status).toBe(403)
+
+  const savePluginUpper = await app.request('/api/save/.VMD-PLUGINS/evil/index.js', {
+    method: 'POST',
+    body: 'alert(1)',
+  })
+  expect(savePluginUpper.status).toBe(403)
 })
 
 test('search never surfaces the reserved config file by name or content', async () => {

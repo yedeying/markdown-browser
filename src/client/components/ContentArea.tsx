@@ -11,9 +11,11 @@ import { downloadSingleFile } from '../utils/download.js'
 import Icon from './ui/Icon.js'
 import Skeleton from './ui/Skeleton.js'
 import EmptyState from './ui/EmptyState.js'
+import { SafePluginSlot } from './ui/ErrorBoundary.js'
 import ExternalUpdateBanner from './ui/ExternalUpdateBanner.js'
 import { showToast } from './ui/Toast.js'
 import { getScroll, setScroll } from '../utils/scrollMemory.js'
+import { findNodeByPath } from '../utils/treeNode.js'
 import { useDelayedFlag } from '../hooks/useDelayedFlag.js'
 import { mediaPlaylistForPath } from '../utils/galleryMedia.js'
 import { pluginRegistry, usePluginsVersion } from '../plugins/registry.js'
@@ -30,11 +32,25 @@ import {
 
 registerBuiltinPlugins()
 
-/** 工具栏内嵌插件设置控件（inToolbar: true 时自动出现在顶栏） */
-const PluginToolbarSelect: FunctionalComponent<{
+/** 工具栏内嵌插件设置控件（支持 select 与 toggle） */
+const PluginToolbarControl: FunctionalComponent<{
   pluginId: string
   setting: PluginSettingDef
 }> = ({ pluginId, setting }) => {
+  if (setting.type === 'toggle') {
+    const [checked, setChecked] = usePluginPref<boolean>(pluginId, setting.key, Boolean(setting.defaultValue))
+    return (
+      <button
+        type="button"
+        class={`btn${checked ? ' active' : ''}`}
+        data-testid={`plugin-setting-${pluginId}-${setting.key}`}
+        aria-pressed={checked}
+        onClick={() => setChecked(!checked)}
+      >
+        {setting.label}
+      </button>
+    )
+  }
   const allowed = setting.options?.map((o) => o.value)
   const [val, setVal] = usePluginPref<string>(pluginId, setting.key, String(setting.defaultValue), allowed)
   return (
@@ -52,12 +68,24 @@ const PluginToolbarSelect: FunctionalComponent<{
   )
 }
 
-/** 移动端更多菜单内的插件设置项 */
+/** 移动端更多菜单内的插件设置项（支持 select 与 toggle） */
 const PluginDropdownSetting: FunctionalComponent<{
   pluginId: string
   setting: PluginSettingDef
   onDone: () => void
 }> = ({ pluginId, setting, onDone }) => {
+  if (setting.type === 'toggle') {
+    const [checked, setChecked] = usePluginPref<boolean>(pluginId, setting.key, Boolean(setting.defaultValue))
+    return (
+      <button
+        type="button"
+        class={`header-dropdown-item${checked ? ' active' : ''}`}
+        onClick={() => { setChecked(!checked); onDone() }}
+      >
+        {setting.label}{checked ? ' ✓' : ''}
+      </button>
+    )
+  }
   const allowed = setting.options?.map((o) => o.value)
   const [val, setVal] = usePluginPref<string>(pluginId, setting.key, String(setting.defaultValue), allowed)
   return (
@@ -74,18 +102,6 @@ const PluginDropdownSetting: FunctionalComponent<{
       ))}
     </>
   )
-}
-
-/** 在 tree 中按 path 查找 FileNode */
-function findNodeByPath(nodes: FileNode[], path: string): FileNode | null {
-  for (const node of nodes) {
-    if (node.path === path) return node
-    if (node.type === 'folder' && node.children) {
-      const found = findNodeByPath(node.children, path)
-      if (found) return found
-    }
-  }
-  return null
 }
 
 type ViewMode = 'preview' | 'edit' | 'code-only'
@@ -327,15 +343,25 @@ const ContentArea: FunctionalComponent<Props> = ({
     })
   }, [editContent, content])
 
+  const activeFilePathRef = useRef(filePath)
+  activeFilePathRef.current = filePath
+  const editContentRef = useRef(editContent)
+  editContentRef.current = editContent
+
   const handleSave = useCallback(async () => {
     if (!filePath || !onSave) return
+    const targetPath = filePath
+    const snapshot = editContent
     setSaving(true)
-    const ok = await onSave(filePath, editContent)
+    const ok = await onSave(targetPath, snapshot)
     setSaving(false)
     if (ok) {
-      setUnsaved(false)
-      // 本地内容已落盘，外部变更提示条不再适用
-      setExternalUpdatePending(false)
+      // 仅当仍在同一文件且保存期间用户未继续输入新内容时才清除 unsaved
+      if (activeFilePathRef.current === targetPath && editContentRef.current === snapshot) {
+        setUnsaved(false)
+        // 本地内容已落盘，外部变更提示条不再适用
+        setExternalUpdatePending(false)
+      }
       showToast('保存成功', 'success')
     } else {
       showToast('保存失败', 'error')
@@ -377,6 +403,7 @@ const ContentArea: FunctionalComponent<Props> = ({
   // - 无未保存改动（预览 / 编辑但已保存）→ 静默重载并恢复滚动位置
   // - 有未保存改动 → 不覆盖，弹出提示条让用户选择
   useEffect(() => {
+    let cancelled = false
     const handler = async (e: Event) => {
       const { path, reconnect } = (e as CustomEvent<{ path: string; reconnect?: boolean }>).detail
       if (!filePath || path !== filePath) return
@@ -385,11 +412,13 @@ const ContentArea: FunctionalComponent<Props> = ({
         if (reconnect && content !== null) {
           try {
             const res = await apiFetch(`/api/file/${encodeURI(path)}`)
+            if (cancelled || activeFilePathRef.current !== path) return
             if (res.ok && (await res.text()) === content) return
           } catch {
             return
           }
         }
+        if (cancelled || activeFilePathRef.current !== path) return
         setExternalUpdatePending(true)
       } else {
         restoreScrollForRef.current = filePath
@@ -402,7 +431,10 @@ const ContentArea: FunctionalComponent<Props> = ({
       }
     }
     window.addEventListener('vmd:file-reload', handler)
-    return () => window.removeEventListener('vmd:file-reload', handler)
+    return () => {
+      cancelled = true
+      window.removeEventListener('vmd:file-reload', handler)
+    }
   }, [filePath, unsaved, content, onSilentReload])
 
   // 提示条：加载新版本 —— 主动放弃本地未保存编辑，重载磁盘内容
@@ -459,7 +491,12 @@ const ContentArea: FunctionalComponent<Props> = ({
     let rafId = 0
     const locate = () => {
       const container = contentBodyRef.current
-      if (container && activePlugin.onConsumeJump?.({ path: filePath, payload, container })) {
+      try {
+        if (container && activePlugin.onConsumeJump?.({ path: filePath, payload, container })) {
+          return
+        }
+      } catch (err) {
+        console.error(`[vmd:plugin] ${activePlugin.id} onConsumeJump failed:`, err)
         return
       }
       if (++frames > 40) return
@@ -844,7 +881,14 @@ const ContentArea: FunctionalComponent<Props> = ({
       }
       // 文件夹插件自定义视图（如静态站点 iframe 预览）
       if (folderPluginCustomActive && folderPlugin?.renderFolder) {
-        return folderPlugin.renderFolder({ node: selectedNode, mode: activeFolderMode })
+        const renderFolder = folderPlugin.renderFolder
+        return (
+          <SafePluginSlot
+            resetKey={`${folderPlugin.id}:${selectedNode.path}:${activeFolderMode}`}
+            label={folderPlugin.name}
+            render={() => renderFolder({ node: selectedNode, mode: activeFolderMode })}
+          />
+        )
       }
       return (
         <FolderView
@@ -875,20 +919,27 @@ const ContentArea: FunctionalComponent<Props> = ({
 
     // 媒体类等不依赖文本内容的插件：直接独占主区域渲染（保留全高舞台）
     if (activePlugin && activePlugin.requiresContent === false && activePlugin.renderMain) {
-      return activePlugin.renderMain({
-        filePath,
-        fileName: fileName || filePath,
-        content: '',
-        parsed: resolvedFile?.parsed ?? null,
-        mode: activePluginMode,
-        theme,
-        node: selectedNode ?? null,
-        contentBodyRef,
-        previewContentRef,
-        onSelectNode,
-        mediaPlaylist,
-        onMediaNavigate: handleMediaNavigate,
-      })
+      const renderMain = activePlugin.renderMain
+      return (
+        <SafePluginSlot
+          resetKey={`${activePlugin.id}:${filePath}:${activePluginMode}`}
+          label={activePlugin.name}
+          render={() => renderMain({
+            filePath,
+            fileName: fileName || filePath,
+            content: '',
+            parsed: resolvedFile?.parsed ?? null,
+            mode: activePluginMode,
+            theme,
+            node: selectedNode ?? null,
+            contentBodyRef,
+            previewContentRef,
+            onSelectNode,
+            mediaPlaylist,
+            onMediaNavigate: handleMediaNavigate,
+          })}
+        />
+      )
     }
 
     // filePath 有值但内容尚未对应该路径：延迟半秒再出骨架；更快则空白，绝不渲染旧文件 raw
@@ -955,30 +1006,44 @@ const ContentArea: FunctionalComponent<Props> = ({
 
     // 插件预览模式（Markdown / JSONL / HTML / 任意外部扩展插件）
     if (viewMode === 'preview') {
-      const tocNode = activePlugin?.renderToc && contentReady && content !== null
-        ? activePlugin.renderToc({
-            filePath,
-            parsed: resolvedFile?.parsed ?? null,
-            mode: activePluginMode,
-            scrollContainerRef: contentBodyRef,
-            previewContentRef,
-          })
+      const renderToc = activePlugin?.renderToc
+      const tocNode = renderToc && contentReady && content !== null
+        ? (
+          <SafePluginSlot
+            resetKey={`${activePlugin!.id}:toc:${filePath}:${activePluginMode}`}
+            label={`${activePlugin!.name} 目录`}
+            render={() => renderToc({
+              filePath,
+              parsed: resolvedFile?.parsed ?? null,
+              mode: activePluginMode,
+              scrollContainerRef: contentBodyRef,
+              previewContentRef,
+            })}
+          />
+        )
         : null
-      const mainNode = contentReady && content !== null && activePlugin?.renderMain
-        ? activePlugin.renderMain({
-            filePath,
-            fileName: fileName || filePath,
-            content,
-            parsed: resolvedFile?.parsed ?? null,
-            mode: activePluginMode,
-            theme,
-            node: selectedNode ?? null,
-            contentBodyRef,
-            previewContentRef,
-            onSave: onSave ? async (next: string) => { await onSave(filePath, next) } : undefined,
-            onCheckboxToggle: onSave ? handleCheckboxToggle : undefined,
-            onSelectNode,
-          })
+      const renderMain = activePlugin?.renderMain
+      const mainNode = contentReady && content !== null && renderMain
+        ? (
+          <SafePluginSlot
+            resetKey={`${activePlugin!.id}:main:${filePath}:${activePluginMode}`}
+            label={activePlugin!.name}
+            render={() => renderMain({
+              filePath,
+              fileName: fileName || filePath,
+              content,
+              parsed: resolvedFile?.parsed ?? null,
+              mode: activePluginMode,
+              theme,
+              node: selectedNode ?? null,
+              contentBodyRef,
+              previewContentRef,
+              onSave: onSave ? async (next: string) => { await onSave(filePath, next) } : undefined,
+              onCheckboxToggle: onSave ? handleCheckboxToggle : undefined,
+              onSelectNode,
+            })}
+          />
+        )
         : null
       const enableWidthDrag = activePlugin?.id === 'builtin.markdown' && contentReady && content !== null && content !== ''
       return (
@@ -1240,11 +1305,11 @@ const ContentArea: FunctionalComponent<Props> = ({
                       )}
                     </div>
                   )}
-                  {/* 插件声明的工具栏快捷设置项（如风格下拉） */}
+                  {/* 插件声明的工具栏快捷设置项（支持 select 与 toggle） */}
                   {activePlugin && viewMode === 'preview' && filePath && (activePlugin.settings || [])
-                    .filter((s) => s.inToolbar && s.type === 'select' && (!s.toolbarModes || s.toolbarModes.includes(activePluginMode)))
+                    .filter((s) => s.inToolbar && (!s.toolbarModes || s.toolbarModes.includes(activePluginMode)))
                     .map((s) => (
-                      <PluginToolbarSelect key={`${activePlugin.id}:${s.key}`} pluginId={activePlugin.id} setting={s} />
+                      <PluginToolbarControl key={`${activePlugin.id}:${s.key}`} pluginId={activePlugin.id} setting={s} />
                     ))}
                 </div>
               )}
@@ -1317,7 +1382,7 @@ const ContentArea: FunctionalComponent<Props> = ({
                             >源码编辑</button>
                           )}
                           {viewMode === 'preview' && (activePlugin?.settings || [])
-                            .filter((s) => s.inToolbar && s.type === 'select' && (!s.toolbarModes || s.toolbarModes.includes(activePluginMode)))
+                            .filter((s) => s.inToolbar && (!s.toolbarModes || s.toolbarModes.includes(activePluginMode)))
                             .map((s) => (
                               <PluginDropdownSetting
                                 key={`${activePlugin!.id}:${s.key}`}

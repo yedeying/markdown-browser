@@ -14,29 +14,59 @@ interface Props {
   filePath?: string | null
 }
 
+function readTocItems(el: HTMLElement): TocItem[] {
+  const headings = el.querySelectorAll('h1, h2, h3, h4')
+  const tocItems: TocItem[] = []
+  headings.forEach((h) => {
+    const id = h.getAttribute('id') || ''
+    const level = parseInt(h.tagName[1], 10)
+    tocItems.push({ id, text: h.textContent || '', level })
+  })
+  return tocItems
+}
+
+function sameTocItems(a: TocItem[], b: TocItem[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].text !== b[i].text || a[i].level !== b[i].level) {
+      return false
+    }
+  }
+  return true
+}
+
 const TableOfContents: FunctionalComponent<Props> = ({ contentRef, filePath }) => {
   const [items, setItems] = useState<TocItem[]>([])
   const [activeId, setActiveId] = useState('')
 
+  // 用 MutationObserver + 内容变更比对替代无依赖 useEffect，彻底避免无限重渲染循环
   useEffect(() => {
     const el = contentRef.current
     if (!el) return
 
-    const headings = el.querySelectorAll('h1, h2, h3, h4')
-    const tocItems: TocItem[] = []
-    headings.forEach((h) => {
-      const id = h.getAttribute('id') || ''
-      const level = parseInt(h.tagName[1])
-      tocItems.push({ id, text: h.textContent || '', level })
-    })
-    setItems(tocItems)
-  })
+    const syncHeadings = () => {
+      const next = readTocItems(el)
+      setItems((prev) => (sameTocItems(prev, next) ? prev : next))
+    }
 
+    syncHeadings()
+
+    if (typeof MutationObserver === 'undefined') return
+    const observer = new MutationObserver(syncHeadings)
+    observer.observe(el, { childList: true, subtree: true, characterData: true })
+    return () => observer.disconnect()
+  }, [contentRef, filePath])
+
+  // 监听实际滚动容器（外层 .content-body），而非不滚动的 .markdown-body 自身
   useEffect(() => {
     const el = contentRef.current
     if (!el) return
 
-    const handleScroll = () => {
+    const scrollHost: HTMLElement = (el.closest('.content-body') as HTMLElement | null) || el
+    let rafId = 0
+
+    const updateActive = () => {
+      rafId = 0
       const headings = el.querySelectorAll('h1, h2, h3, h4')
       let current = ''
       headings.forEach((h) => {
@@ -44,12 +74,27 @@ const TableOfContents: FunctionalComponent<Props> = ({ contentRef, filePath }) =
           current = h.getAttribute('id') || ''
         }
       })
-      setActiveId(current)
+      setActiveId((prev) => (prev === current ? prev : current))
     }
 
-    el.addEventListener('scroll', handleScroll)
-    return () => el.removeEventListener('scroll', handleScroll)
-  }, [contentRef.current])
+    const handleScroll = () => {
+      if (rafId) return
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(updateActive)
+      } else {
+        updateActive()
+      }
+    }
+
+    updateActive()
+    scrollHost.addEventListener('scroll', handleScroll, { passive: true })
+    return () => {
+      scrollHost.removeEventListener('scroll', handleScroll)
+      if (rafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [contentRef, filePath, items.length])
 
   if (items.length === 0) return null
 

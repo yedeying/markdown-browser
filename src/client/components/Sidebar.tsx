@@ -89,7 +89,16 @@ const Sidebar: FunctionalComponent<Props> = ({
     setIsResizing(false)
     window.removeEventListener('pointermove', handlePointerMove)
     window.removeEventListener('pointerup', handlePointerUp)
+    window.removeEventListener('pointercancel', handlePointerUp)
   }, [handlePointerMove])
+
+  useEffect(() => {
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', handlePointerUp)
+      window.removeEventListener('pointercancel', handlePointerUp)
+    }
+  }, [handlePointerMove, handlePointerUp])
 
   const handleResizeStart = (e: PointerEvent) => {
     e.preventDefault()
@@ -97,6 +106,7 @@ const Sidebar: FunctionalComponent<Props> = ({
     setIsResizing(true)
     window.addEventListener('pointermove', handlePointerMove)
     window.addEventListener('pointerup', handlePointerUp)
+    window.addEventListener('pointercancel', handlePointerUp)
   }
 
   const handleSelect = (node: FileNode) => {

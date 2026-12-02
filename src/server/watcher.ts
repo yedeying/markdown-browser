@@ -1,13 +1,15 @@
-import { watch } from 'fs'
+import { watch, realpathSync } from 'fs'
 import { dirname, join, relative } from 'path'
-import { realpathSync } from 'fs'
 import type { WatchEvent } from '../types.js'
+import { isInsideRealPath } from './path-safety.js'
 
-type SSEWriter = (data: string) => void
+type SSEWriter = (data: string) => void | Promise<unknown>
 
 export interface FileWatcher {
   addClient: (writer: SSEWriter, clientId?: string) => void
   removeClient: (writer: SSEWriter, clientId?: string) => void
+  /** 订阅 watcher 关闭事件（用于立刻终止挂起的 SSE 连接并清理定时器） */
+  onClose?: (listener: () => void) => () => void
   close: () => void
   /** 订阅内部事件（供缓存失效使用；不走 SSE 通道） */
   onEvent: (listener: (e: WatchEvent) => void) => () => void
@@ -34,14 +36,13 @@ const DEBOUNCE_MS = 200
 const DEFAULT_DISCONNECT_GRACE_MS = 15_000
 /** 单客户端最多同步的可视目录数 */
 const MAX_CLIENT_SYNC_PATHS = 128
-
-/** 活跃叶路径上限：超过后淘汰最久未触达的路径（LRU） */
+/** 最多同时跟踪的 sync clientId 数，防止伪造 clientId 无限泄漏内存与 fd */
+const MAX_SYNC_CLIENTS = 128
+/** 活跃叶路径上限 */
 const MAX_ACTIVE_PATHS = 512
+/** 全局 FSWatcher 硬上限，防止多客户端并集+祖先闭包打满 inotify/ulimit */
+const MAX_WATCHERS = 512
 
-/**
- * 家目录作 root 时，这些路径会疯狂写入（浏览器缓存等）。
- * watch 命中后若广播 tree-change，客户端会刷屏请求 /api/files。
- */
 const WATCH_NOISE_PREFIXES = [
   'Library/',
   'Library',
@@ -75,7 +76,6 @@ const WATCH_NOISE_SEGMENTS = new Set([
   'com.apple.bird',
 ])
 
-/** 供测试与 watcher 共用：是否应忽略该相对路径上的 fs 事件 */
 export function shouldIgnoreWatchPath(filename: string): boolean {
   const normalized = filename.replace(/\\/g, '/').replace(/^\.\//, '')
   if (!normalized || normalized === '.') return false
@@ -88,11 +88,23 @@ export function shouldIgnoreWatchPath(filename: string): boolean {
 export function createWatcher(target: string): FileWatcher {
   const clients = new Set<SSEWriter>()
   const listeners = new Set<(e: WatchEvent) => void>()
+  const closeListeners = new Set<() => void>()
+
+  function dropWriter(writer: SSEWriter) {
+    clients.delete(writer)
+  }
 
   function broadcast(event: WatchEvent) {
     const payload = `data: ${JSON.stringify(event)}\n\n`
-    for (const writer of clients) {
-      try { writer(payload) } catch { clients.delete(writer) }
+    for (const writer of Array.from(clients)) {
+      try {
+        const res = writer(payload)
+        if (res && typeof (res as Promise<unknown>).catch === 'function') {
+          void (res as Promise<unknown>).catch(() => dropWriter(writer))
+        }
+      } catch {
+        dropWriter(writer)
+      }
     }
     for (const l of listeners) {
       try { l(event) } catch { /* ignore */ }
@@ -110,15 +122,24 @@ export function createWatcher(target: string): FileWatcher {
 
   const pingInterval = setInterval(() => {
     broadcast({ type: 'ping' })
-  }, 30_000)
+  }, 25_000)
+  pingInterval.unref?.()
 
   return {
     addClient(writer) { clients.add(writer) },
     removeClient(writer) { clients.delete(writer) },
+    onClose(listener) {
+      closeListeners.add(listener)
+      return () => closeListeners.delete(listener)
+    },
     close() {
       if (timer) clearTimeout(timer)
       clearInterval(pingInterval)
       watcher.close()
+      for (const fn of closeListeners) {
+        try { fn() } catch { /* ignore */ }
+      }
+      closeListeners.clear()
       clients.clear()
       listeners.clear()
     },
@@ -126,12 +147,10 @@ export function createWatcher(target: string): FileWatcher {
       listeners.add(listener)
       return () => listeners.delete(listener)
     },
-    notifyTreeChange() {
-      /* 单文件模式无目录树 */
-    },
-    ensureWatched() { /* 单文件模式无目录树 */ },
-    releasePath() { /* 单文件模式无目录树 */ },
-    syncWatched() { /* 单文件模式无目录树 */ },
+    notifyTreeChange() {},
+    ensureWatched() {},
+    releasePath() {},
+    syncWatched() {},
     activeCount() { return 0 },
   }
 }
@@ -141,42 +160,77 @@ export interface DirWatcherOptions {
   graceMs?: number
 }
 
-/**
- * 目录模式 watcher —— 按需监听。
- *
- * 不做启动期全量 recursive watch：挂载点可能包含 50 万文件的 NAS 数据盘，
- * 任何「按目标计费」的实现（bun 1.3.11 每目标 ~2 fd、inotify 每目录一个
- * watch）都会把进程 fd 打满。改为：只有客户端实际展开/列出的目录（以及
- * 编辑器打开的文件所在目录）才注册 watch，路径的祖先链一并覆盖；支持多
- * 客户端显式 syncWatched（取并集）与断线宽限期（覆盖刷新/短断线重连）。
- */
 export function createDirWatcher(basePath: string, options?: DirWatcherOptions): FileWatcher {
   const graceMs = options?.graceMs ?? DEFAULT_DISCONNECT_GRACE_MS
-  const clients = new Set<SSEWriter>()
+  const clients = new Map<SSEWriter, string | undefined>()
+  const clientConnCount = new Map<string, number>()
   const listeners = new Set<(e: WatchEvent) => void>()
-  // 隐式活跃叶路径（由 /api/files 等触发）→ 最近触达时间。Map 迭代序 = 使用序（LRU）
+  const closeListeners = new Set<() => void>()
+
   const activePaths = new Map<string, number>()
-  // 显式按客户端会话维护的可视目录集合：clientId → Set<relPath>
   const clientPaths = new Map<string, Set<string>>()
-  // 单客户端断线后的宽限清理定时器
   const clientGraceTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  // 全部 SSE 断开后的全局宽限清理定时器
   let globalGraceTimer: ReturnType<typeof setTimeout> | null = null
-  // 实际 watch 的目录（祖先闭包）→ FSWatcher
   const watchers = new Map<string, ReturnType<typeof watch>>()
-  let sseCount = 0
+
+  function scheduleClientCleanup(clientId: string, delayMs: number) {
+    const prev = clientGraceTimers.get(clientId)
+    if (prev) clearTimeout(prev)
+    const t = setTimeout(() => {
+      clientGraceTimers.delete(clientId)
+      // 仅在该 clientId 确实已无活跃连接时才移除其订阅（消除重连竞态）
+      if ((clientConnCount.get(clientId) ?? 0) > 0) return
+      clientPaths.delete(clientId)
+      reconcile()
+    }, delayMs)
+    t.unref?.()
+    clientGraceTimers.set(clientId, t)
+  }
+
+  function removeClientInternal(writer: SSEWriter, explicitClientId?: string) {
+    if (!clients.has(writer)) return
+    const clientId = explicitClientId ?? clients.get(writer)
+    clients.delete(writer)
+
+    if (clientId) {
+      const nextCount = Math.max(0, (clientConnCount.get(clientId) ?? 1) - 1)
+      if (nextCount === 0) {
+        clientConnCount.delete(clientId)
+        if (clientPaths.has(clientId)) {
+          scheduleClientCleanup(clientId, graceMs)
+        }
+      } else {
+        clientConnCount.set(clientId, nextCount)
+      }
+    }
+
+    if (clients.size === 0) {
+      if (globalGraceTimer) clearTimeout(globalGraceTimer)
+      globalGraceTimer = setTimeout(() => {
+        globalGraceTimer = null
+        if (clients.size === 0) clearActive()
+      }, graceMs)
+      globalGraceTimer.unref?.()
+    }
+  }
 
   function broadcast(event: WatchEvent) {
     const payload = `data: ${JSON.stringify(event)}\n\n`
-    for (const writer of clients) {
-      try { writer(payload) } catch { clients.delete(writer) }
+    for (const [writer, cid] of Array.from(clients.entries())) {
+      try {
+        const res = writer(payload)
+        if (res && typeof (res as Promise<unknown>).catch === 'function') {
+          void (res as Promise<unknown>).catch(() => removeClientInternal(writer, cid))
+        }
+      } catch {
+        removeClientInternal(writer, cid)
+      }
     }
     for (const l of listeners) {
       try { l(event) } catch { /* ignore */ }
     }
   }
 
-  // 合并相近事件：每个 filename 最多在 DEBOUNCE_MS 内触发一次
   const pending = new Map<string, { timer: ReturnType<typeof setTimeout> }>()
 
   function schedule(filename: string) {
@@ -186,11 +240,9 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
     if (existing) clearTimeout(existing.timer)
     const timer = setTimeout(() => {
       pending.delete(normalized)
-      // 所有受监听文件变更均推送精准 reload(path)，由前端按 currentPath 决定是否重载
       if (normalized) {
         broadcast({ type: 'reload', mtime: Date.now(), path: normalized })
       }
-      // tree-change 带上受影响目录（文件所在目录的相对路径）
       const affectedPath = dirname(normalized)
       broadcast({ type: 'tree-change', affectedPath: affectedPath === '.' ? '' : affectedPath })
     }, DEBOUNCE_MS)
@@ -199,12 +251,12 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
 
   const normalizeRel = (p: string) => p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
 
-  /** 需要 watch 的目录集合 = 所有活跃叶路径 + 所有在线客户端订阅路径的祖先闭包 */
   function reconcile() {
     const need = new Set<string>()
     const addWithAncestors = (p: string) => {
       let cur = p
       while (true) {
+        if (need.size >= MAX_WATCHERS && !need.has(cur)) break
         need.add(cur)
         if (!cur) break
         const i = cur.lastIndexOf('/')
@@ -215,14 +267,26 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
     for (const set of clientPaths.values()) {
       for (const p of set) addWithAncestors(p)
     }
-    // 新增
+
+    // 先移除不再被覆盖的 watcher，释放 fd 配额
+    for (const [abs, w] of watchers) {
+      const rel = abs === basePath ? '' : relative(basePath, abs).replace(/\\/g, '/')
+      if (need.has(rel)) continue
+      try { w.close() } catch { /* ignore */ }
+      watchers.delete(abs)
+    }
+
+    // 新增（严格受全局 MAX_WATCHERS 硬上限保护）
     for (const rel of need) {
+      if (watchers.size >= MAX_WATCHERS) break
       const abs = rel ? join(basePath, rel) : basePath
       if (watchers.has(abs)) continue
       let w: ReturnType<typeof watch>
       try {
         w = watch(abs, { recursive: false }, (_eventType, filename) => {
-          const name = typeof filename === 'string' ? filename : filename?.toString() ?? ''
+          const name = typeof filename === 'string'
+            ? filename
+            : filename ? String(filename) : ''
           schedule(rel ? `${rel}/${name}` : name)
         })
       } catch {
@@ -231,22 +295,14 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
       w.on('error', () => { /* ignore symlink / 权限问题 */ })
       watchers.set(abs, w)
     }
-    // 移除不再被覆盖的
-    for (const [abs, w] of watchers) {
-      const rel = abs === basePath ? '' : relative(basePath, abs)
-      if (need.has(rel)) continue
-      try { w.close() } catch { /* ignore */ }
-      watchers.delete(abs)
-    }
   }
 
-  /** 路径越界防护：解析后必须仍在 basePath 内 */
   function assertInside(relPath: string): boolean {
     const abs = relPath ? join(basePath, relPath) : basePath
     try {
       const realBase = realpathSync(basePath)
       const realAbs = realpathSync(abs)
-      return realAbs === realBase || realAbs.startsWith(realBase + '/')
+      return isInsideRealPath(realAbs, realBase, true)
     } catch {
       return false
     }
@@ -261,7 +317,6 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
     const norm = normalizeRel(relPath)
     if (!assertInside(norm)) return
     touch(norm)
-    // LRU：超出上限淘汰最久未触达
     while (activePaths.size > MAX_ACTIVE_PATHS) {
       const oldest = activePaths.keys().next().value
       if (oldest === undefined) break
@@ -275,6 +330,27 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
     activePaths.delete(norm)
     for (const set of clientPaths.values()) set.delete(norm)
     reconcile()
+  }
+
+  function evictExcessClients() {
+    while (clientPaths.size > MAX_SYNC_CLIENTS) {
+      // 优先淘汰没有活跃 SSE 连接的僵尸 clientId
+      let victim: string | undefined
+      for (const cid of clientPaths.keys()) {
+        if ((clientConnCount.get(cid) ?? 0) === 0) {
+          victim = cid
+          break
+        }
+      }
+      if (!victim) victim = clientPaths.keys().next().value
+      if (!victim) break
+      const t = clientGraceTimers.get(victim)
+      if (t) {
+        clearTimeout(t)
+        clientGraceTimers.delete(victim)
+      }
+      clientPaths.delete(victim)
+    }
   }
 
   function syncWatched(clientId: string, relPaths: string[]) {
@@ -293,9 +369,18 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
       const norm = normalizeRel(raw)
       if (assertInside(norm)) next.add(norm)
     }
-    if (next.size > 0) clientPaths.set(clientId, next)
-    else clientPaths.delete(clientId)
-    // 客户端已进入显式同步模式时，收敛旧隐式路径避免僵尸监听残留
+    if (next.size > 0) {
+      // LRU 更新顺序
+      if (clientPaths.has(clientId)) clientPaths.delete(clientId)
+      clientPaths.set(clientId, next)
+      evictExcessClients()
+      // 若此时该 clientId 尚未建立 SSE 连接，挂上宽限清理定时器，防止无 SSE 调用造成永久 fd 泄漏
+      if ((clientConnCount.get(clientId) ?? 0) === 0) {
+        scheduleClientCleanup(clientId, Math.max(graceMs * 2, 1000))
+      }
+    } else {
+      clientPaths.delete(clientId)
+    }
     activePaths.clear()
     reconcile()
   }
@@ -308,12 +393,17 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
 
   const pingInterval = setInterval(() => {
     broadcast({ type: 'ping' })
-  }, 30_000)
+  }, 25_000)
+  pingInterval.unref?.()
 
   return {
     addClient(writer, clientId) {
-      clients.add(writer)
-      sseCount++
+      if (!clients.has(writer)) {
+        clients.set(writer, clientId)
+        if (clientId) {
+          clientConnCount.set(clientId, (clientConnCount.get(clientId) ?? 0) + 1)
+        }
+      }
       if (globalGraceTimer) {
         clearTimeout(globalGraceTimer)
         globalGraceTimer = null
@@ -327,26 +417,11 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
       }
     },
     removeClient(writer, clientId) {
-      clients.delete(writer)
-      sseCount = Math.max(0, sseCount - 1)
-      // 单客户端断开：宽限期后再移除其订阅，避免刷新/短断线抖动
-      if (clientId && clientPaths.has(clientId)) {
-        const prev = clientGraceTimers.get(clientId)
-        if (prev) clearTimeout(prev)
-        clientGraceTimers.set(clientId, setTimeout(() => {
-          clientGraceTimers.delete(clientId)
-          clientPaths.delete(clientId)
-          reconcile()
-        }, graceMs))
-      }
-      // 最后一个页面断开：宽限期后若仍无连接，释放全部监听
-      if (sseCount === 0) {
-        if (globalGraceTimer) clearTimeout(globalGraceTimer)
-        globalGraceTimer = setTimeout(() => {
-          globalGraceTimer = null
-          if (sseCount === 0) clearActive()
-        }, graceMs)
-      }
+      removeClientInternal(writer, clientId)
+    },
+    onClose(listener) {
+      closeListeners.add(listener)
+      return () => closeListeners.delete(listener)
     },
     close() {
       for (const { timer } of pending.values()) clearTimeout(timer)
@@ -358,8 +433,13 @@ export function createDirWatcher(basePath: string, options?: DirWatcherOptions):
         globalGraceTimer = null
       }
       clearInterval(pingInterval)
+      for (const fn of closeListeners) {
+        try { fn() } catch { /* ignore */ }
+      }
+      closeListeners.clear()
       clearActive()
       clients.clear()
+      clientConnCount.clear()
       listeners.clear()
     },
     onEvent(listener) {
