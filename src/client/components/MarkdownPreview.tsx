@@ -39,6 +39,7 @@ const MarkdownPreview: FunctionalComponent<Props> = ({ markdown, contentRef, cla
   const containerRef = useRef<HTMLDivElement>(null)
   const filePathRef = useRef(filePath)
   filePathRef.current = filePath
+  const lastScrolledHashRef = useRef('')
   const [lightbox, setLightbox] = useState<{ items: MediaLightboxItem[]; startIndex: number } | null>(null)
 
   useEffect(() => {
@@ -93,13 +94,17 @@ const MarkdownPreview: FunctionalComponent<Props> = ({ markdown, contentRef, cla
       })
     })
 
-    // URL hash：展开祖先后滚动
+    // URL hash：展开祖先后滚动（仅在文件切换或 hash 变化时执行，避免文件热更新把阅读位置拉回旧 hash）
     const hash = window.location.hash.replace(/^#/, '')
-    if (hash) {
+    const hashKey = hash ? `${filePath || ''}#${hash}` : ''
+    if (hash && lastScrolledHashRef.current !== hashKey) {
+      lastScrolledHashRef.current = hashKey
       expandHeadingAncestors(containerRef.current, hash, filePath)
       requestAnimationFrame(() => {
         findElementByDomId(containerRef.current!, hash)?.scrollIntoView({ block: 'start' })
       })
+    } else if (!hash) {
+      lastScrolledHashRef.current = ''
     }
 
     // 暴露 ref

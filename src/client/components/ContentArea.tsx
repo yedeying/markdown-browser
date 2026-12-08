@@ -104,6 +104,14 @@ const PluginDropdownSetting: FunctionalComponent<{
   )
 }
 
+/** 绕过容器上的 scroll-behavior: smooth，瞬间设置 scrollTop，避免恢复阅读位置或切文件时缓慢滚动 */
+function setScrollTopInstant(el: HTMLElement, top: number): void {
+  const prev = el.style.scrollBehavior
+  el.style.scrollBehavior = 'auto'
+  el.scrollTop = top
+  el.style.scrollBehavior = prev
+}
+
 type ViewMode = 'preview' | 'edit' | 'code-only'
 
 interface Props {
@@ -248,9 +256,10 @@ const ContentArea: FunctionalComponent<Props> = ({
   const [saving, setSaving] = useState(false)
   // SSE 检测到磁盘变化、但本地有未保存编辑时：不静默覆盖，弹出提示条让用户选择
   const [externalUpdatePending, setExternalUpdatePending] = useState(false)
-  // 待恢复滚动位置的文件路径（打开文件 / 静默重载都会置位）；
+  // 待恢复滚动位置的文件路径与可选实时高度（打开文件 / 静默重载都会置位）；
   // 记路径而不是布尔值，这样切到别的文件时上一个待恢复请求会自动失效。
-  const restoreScrollForRef = useRef<string | null>(null)
+  // top 非空时优先用重载前现场捕获的 scrollTop（避免 200ms 防抖未落盘或 sessionStorage 不可用），否则读 getScroll。
+  const restoreScrollForRef = useRef<{ path: string; top: number | null } | null>(null)
   const contentBodyRef = useRef<HTMLDivElement>(null)
   const tocRef = useRef<HTMLElement | null>(null)
   const previewContentRef = useRef<HTMLElement | null>(null)
@@ -265,9 +274,9 @@ const ContentArea: FunctionalComponent<Props> = ({
     setExternalUpdatePending(false)
     setEditContent('') // 立刻清空，避免下一文件用 code-only 时闪一帧旧 raw
     if (contentBodyRef.current) {
-      contentBodyRef.current.scrollTop = 0
+      setScrollTopInstant(contentBodyRef.current, 0)
     }
-    restoreScrollForRef.current = filePath
+    restoreScrollForRef.current = filePath ? { path: filePath, top: null } : null
   }, [filePath])
 
   // content 就绪后同步编辑缓冲；未保存时不覆盖
@@ -421,11 +430,13 @@ const ContentArea: FunctionalComponent<Props> = ({
         if (cancelled || activeFilePathRef.current !== path) return
         setExternalUpdatePending(true)
       } else {
-        restoreScrollForRef.current = filePath
+        const liveTop = contentBodyRef.current ? contentBodyRef.current.scrollTop : null
+        if (liveTop !== null) setScroll(filePath, liveTop)
+        restoreScrollForRef.current = { path: filePath, top: liveTop }
         const reloaded = await onSilentReload?.()
         // 重载被抑制（self-save 窗口内或内容无变化）：撤回待恢复标记，
         // 否则它会残留到下一次无关的 content 变化上
-        if (reloaded === false && restoreScrollForRef.current === filePath) {
+        if (reloaded === false && restoreScrollForRef.current?.path === filePath) {
           restoreScrollForRef.current = null
         }
       }
@@ -441,9 +452,11 @@ const ContentArea: FunctionalComponent<Props> = ({
   const handleExternalReload = useCallback(async () => {
     setExternalUpdatePending(false)
     setUnsaved(false)
-    restoreScrollForRef.current = filePath
+    const liveTop = contentBodyRef.current ? contentBodyRef.current.scrollTop : null
+    if (filePath && liveTop !== null) setScroll(filePath, liveTop)
+    restoreScrollForRef.current = filePath ? { path: filePath, top: liveTop } : null
     const reloaded = await onSilentReload?.()
-    if (reloaded === false && restoreScrollForRef.current === filePath) {
+    if (reloaded === false && restoreScrollForRef.current?.path === filePath) {
       restoreScrollForRef.current = null
     }
   }, [filePath, onSilentReload])
@@ -453,29 +466,30 @@ const ContentArea: FunctionalComponent<Props> = ({
     setExternalUpdatePending(false)
   }, [])
 
-  // 内容渲染完成后恢复滚动位置（rAF + 一次重试，等待预览重新排版）。
+  // 内容渲染完成后恢复滚动位置（同步首帧 + rAF 重试，等待预览重新排版）。
   // 覆盖两种场景：会话内重新打开同一文件、SSE 静默重载。
   useEffect(() => {
-    const pendingPath = restoreScrollForRef.current
-    if (!pendingPath) return
+    const pending = restoreScrollForRef.current
+    if (!pending) return
     // 已经切到别的文件：待恢复请求作废
-    if (pendingPath !== filePath) {
+    if (pending.path !== filePath) {
       restoreScrollForRef.current = null
       return
     }
     // 内容尚未到达，等下一次 content 变化
     if (!contentReady) return
     // 列视图插件带 jumpState 跳转：让位给下面的插件定位 effect，避免被旧像素位置覆盖
-    if (hasPendingPluginJump(pendingPath)) {
+    if (hasPendingPluginJump(pending.path)) {
       restoreScrollForRef.current = null
       return
     }
     restoreScrollForRef.current = null
-    const target = getScroll(pendingPath)
+    const target = pending.top !== null ? pending.top : getScroll(pending.path)
     if (!target) return
     const apply = () => {
-      if (contentBodyRef.current) contentBodyRef.current.scrollTop = target
+      if (contentBodyRef.current) setScrollTopInstant(contentBodyRef.current, target)
     }
+    apply()
     requestAnimationFrame(() => {
       apply()
       requestAnimationFrame(apply)

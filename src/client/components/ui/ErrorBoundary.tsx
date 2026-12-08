@@ -68,6 +68,11 @@ export default class ErrorBoundary extends Component<Props, State> {
   }
 }
 
+/** 稳定的内部包装组件：切勿在 SafePluginSlot 内联定义，否则每次重渲染都会导致插件子树卸载重建、滚动位置归零 */
+function SafePluginInner({ render }: { render: () => ComponentChildren }) {
+  return <>{render()}</>
+}
+
 /** 延迟在 ErrorBoundary 子树内执行 render 回调，同步/子组件抛错均能被安全隔离 */
 export function SafePluginSlot({
   resetKey,
@@ -78,10 +83,9 @@ export function SafePluginSlot({
   label?: string
   render: () => ComponentChildren
 }) {
-  const Inner = () => <>{render()}</>
   return (
     <ErrorBoundary resetKey={resetKey} label={label}>
-      <Inner />
+      <SafePluginInner render={render} />
     </ErrorBoundary>
   )
 }

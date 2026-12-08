@@ -168,3 +168,48 @@ test('tocCollapsed pref and symmetric reading width math + appearance override',
   applyAppearancePrefs(fakeRoot, false)
   expect(fakeRoot.style.getPropertyValue('--reading-width')).toBe('900px')
 })
+
+test('markdown preview stays mounted and preserves live scrollTop on silent file reload', async () => {
+  const initialMd = '# Title\n\n' + Array.from({ length: 30 }, (_, i) => `Paragraph ${i + 1}`).join('\n\n')
+  const updatedMd = initialMd + '\n\nAppended live update'
+
+  let currentContent = initialMd
+  const rerender = () => {
+    act(() => render(h(ContentArea, {
+      filePath: 'docs/live.md',
+      content: currentContent,
+      contentReady: true,
+      loading: false,
+      error: null,
+      theme: 'light',
+      onSilentReload: async () => {
+        currentContent = updatedMd
+        rerender()
+        return true
+      },
+    }), container))
+  }
+
+  rerender()
+
+  const body = container.querySelector('.content-body') as HTMLElement
+  const previewBefore = container.querySelector('[data-testid="markdown-preview"]') as HTMLElement
+  expect(body).not.toBeNull()
+  expect(previewBefore).not.toBeNull()
+
+  // Simulate user scrolling without waiting for the 200ms sessionStorage debounce
+  body.scrollTop = 780
+  act(() => body.dispatchEvent(new dom.Event('scroll')))
+
+  // Trigger SSE silent reload; simulate layout clamping scrollTop to 0 during update
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.CustomEvent('vmd:file-reload', { detail: { path: 'docs/live.md' } }))
+    await Promise.resolve()
+  })
+
+  const previewAfter = container.querySelector('[data-testid="markdown-preview"]') as HTMLElement
+  // SafePluginSlot must keep the same MarkdownPreview DOM node mounted across updates
+  expect(previewAfter).toBe(previewBefore)
+  expect(previewAfter.textContent).toContain('Appended live update')
+  expect(body.scrollTop).toBe(780)
+})
