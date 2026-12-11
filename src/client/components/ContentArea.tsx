@@ -3,6 +3,7 @@ import type { FunctionalComponent, ComponentChildren } from 'preact'
 import MarkdownPreview from './MarkdownPreview.js'
 import Editor, { type EditorHandle } from './Editor.js'
 import FolderView, { type ClipboardState } from './FolderView.js'
+import FolderBreadcrumb from './FolderBreadcrumb.js'
 import { getFileType, getEditorLang, isBinaryContent } from '../utils/fileType.js'
 import type { FileNode } from '../../types.js'
 import ShareDialog from './ShareDialog.js'
@@ -15,6 +16,7 @@ import { SafePluginSlot } from './ui/ErrorBoundary.js'
 import ExternalUpdateBanner from './ui/ExternalUpdateBanner.js'
 import { showToast } from './ui/Toast.js'
 import { getScroll, setScroll } from '../utils/scrollMemory.js'
+import { stickyScrollToEnd } from '../utils/scrollPin.js'
 import { findNodeByPath } from '../utils/treeNode.js'
 import { useDelayedFlag } from '../hooks/useDelayedFlag.js'
 import { mediaPlaylistForPath } from '../utils/galleryMedia.js'
@@ -265,8 +267,6 @@ const ContentArea: FunctionalComponent<Props> = ({
   const previewContentRef = useRef<HTMLElement | null>(null)
   const editorRef = useRef<EditorHandle | null>(null)
   const previewPaneRef = useRef<HTMLDivElement>(null)
-  // 防止滚动事件互相触发死循环
-  const scrollingFrom = useRef<'editor' | 'preview' | null>(null)
 
   // 文件切换时重置未保存态与滚动；视图模式由 defaultViewMode 同步决定，不在此异步 set
   useEffect(() => {
@@ -557,43 +557,122 @@ const ContentArea: FunctionalComponent<Props> = ({
     if (viewMode !== 'edit') return
 
     let cleanup: (() => void) | undefined
+    let cleanupSticky: (() => void) | undefined
+    let raf = 0
+    let tries = 0
 
-    // 等一帧让 DOM 渲染完毕后再绑定
-    const raf = requestAnimationFrame(() => {
+    // 等 DOM 渲染完毕后再绑定；Editor 的 EditorView 由子组件 effect 创建，
+    // 可能晚于父组件这一帧，拿不到 ref 就继续等而不是放弃。
+    const bind = () => {
       const scrollDOM = editorRef.current?.getScrollDOM()
       const previewEl = previewPaneRef.current
-      if (!scrollDOM || !previewEl) return
+      if (!scrollDOM || !previewEl) {
+        if (++tries < 300) raf = requestAnimationFrame(bind)
+        return
+      }
+
+      // 双向同步只在「用户正在操作的那一侧」生效：程序化写入另一侧会产生回声 scroll，
+      // 若回声又反过来写回，就会和编辑器不断增高的高度互相拉扯（表现为滚不到底、总被拉回）。
+      // 因此：记录自己写入的目标位置，回声到达时跳过；并且回声不触发反向同步。
+      const EPS = 2
+      let expectedEditorTop: number | null = null
+      let expectedPreviewTop: number | null = null
+      /** 'editor' | 'preview'：当前由哪一侧驱动 */
+      let driver: 'editor' | 'preview' | null = null
 
       const syncFromEditor = () => {
-        if (scrollingFrom.current === 'preview') return
-        scrollingFrom.current = 'editor'
-        const pct = scrollDOM.scrollTop / (scrollDOM.scrollHeight - scrollDOM.clientHeight || 1)
-        previewEl.scrollTop = pct * (previewEl.scrollHeight - previewEl.clientHeight)
-        requestAnimationFrame(() => { scrollingFrom.current = null })
+        const top = scrollDOM.scrollTop
+        if (expectedEditorTop !== null && Math.abs(top - expectedEditorTop) <= EPS) {
+          // 自己写进去的位置的回声
+          expectedEditorTop = null
+          return
+        }
+        expectedEditorTop = null
+        if (driver === 'preview') return
+        driver = 'editor'
+        const edMax = scrollDOM.scrollHeight - scrollDOM.clientHeight
+        const pvMax = previewEl.scrollHeight - previewEl.clientHeight
+        // 编辑器贴底就直接把预览也贴底：两侧高度估算方式不同，百分比在中段会漂
+        const target =
+          edMax > 0 && top >= edMax - EPS ? pvMax : (top / (edMax || 1)) * pvMax
+        if (Math.abs(previewEl.scrollTop - target) > EPS) {
+          expectedPreviewTop = target
+          previewEl.scrollTop = target
+        }
+        requestAnimationFrame(() => {
+          if (driver === 'editor') driver = null
+        })
       }
 
       const syncFromPreview = () => {
-        if (scrollingFrom.current === 'editor') return
-        scrollingFrom.current = 'preview'
-        const pct = previewEl.scrollTop / (previewEl.scrollHeight - previewEl.clientHeight || 1)
-        scrollDOM.scrollTop = pct * (scrollDOM.scrollHeight - scrollDOM.clientHeight)
-        requestAnimationFrame(() => { scrollingFrom.current = null })
+        const top = previewEl.scrollTop
+        if (expectedPreviewTop !== null && Math.abs(top - expectedPreviewTop) <= EPS) {
+          expectedPreviewTop = null
+          return
+        }
+        expectedPreviewTop = null
+        if (driver === 'editor') return
+        driver = 'preview'
+        const pvMax = previewEl.scrollHeight - previewEl.clientHeight
+        const edMax = scrollDOM.scrollHeight - scrollDOM.clientHeight
+        const target =
+          pvMax > 0 && top >= pvMax - EPS ? edMax : (top / (pvMax || 1)) * edMax
+        if (Math.abs(scrollDOM.scrollTop - target) > EPS) {
+          expectedEditorTop = target
+          scrollDOM.scrollTop = target
+        }
+        requestAnimationFrame(() => {
+          if (driver === 'preview') driver = null
+        })
       }
 
       scrollDOM.addEventListener('scroll', syncFromEditor, { passive: true })
       previewEl.addEventListener('scroll', syncFromPreview, { passive: true })
 
+      // 编辑器内容高度在滚动中被逐步测量变高，一次滚到底到不了真正末尾，这里补齐；
+      // 预览侧同理（图片/代码块懒渲染也会改变高度）
+      cleanupSticky = stickyScrollToEnd(scrollDOM)
+      const cleanupStickyPreview = stickyScrollToEnd(previewEl)
+
       cleanup = () => {
         scrollDOM.removeEventListener('scroll', syncFromEditor)
         previewEl.removeEventListener('scroll', syncFromPreview)
+        cleanupSticky?.()
+        cleanupStickyPreview()
       }
-    })
+    }
+
+    raf = requestAnimationFrame(bind)
 
     return () => {
       cancelAnimationFrame(raf)
       cleanup?.()
+      cleanupSticky?.()
     }
   }, [viewMode])
+
+  // 纯编辑器视图：挂上同样的「一次滚到底」补齐。
+  // Editor 是子组件，其 EditorView（含 scrollDOM）要等它自己的 effect 才创建，
+  // 父组件这一帧的 rAF 可能早于它，拿不到 ref 就必须继续等，不能只试一次。
+  useEffect(() => {
+    if (viewMode !== 'code-only') return
+    let cleanup: (() => void) | undefined
+    let raf = 0
+    let tries = 0
+    const attach = () => {
+      const scrollDOM = editorRef.current?.getScrollDOM()
+      if (scrollDOM) {
+        cleanup = stickyScrollToEnd(scrollDOM)
+        return
+      }
+      if (++tries < 300) raf = requestAnimationFrame(attach)
+    }
+    raf = requestAnimationFrame(attach)
+    return () => {
+      cancelAnimationFrame(raf)
+      cleanup?.()
+    }
+  }, [viewMode, filePath])
 
   // Ctrl/Cmd+S 快捷键
   useEffect(() => {
@@ -848,21 +927,12 @@ const ContentArea: FunctionalComponent<Props> = ({
     }
   }, [isFolderView, selectedNode?.path, selectedNode?.children, loadChildren])
 
-  // 文件视图面包屑：解析 filePath 的父级路径段
-  const fileBreadcrumbs = (() => {
+  // 文件视图面包屑：目录部分（父级路径段）+ 文件名尾段，复用列/文件夹视图的样式
+  const fileDirPath = (() => {
     if (isFolderView || !filePath) return null
     const parts = filePath.split('/')
     if (parts.length <= 1) return null   // 根目录下的文件，只有一段，无需面包屑
-    // 去掉最后一段（文件名），只保留目录部分
-    const dirParts = parts.slice(0, -1)
-    const segments: Array<{ name: string; fullPath: string }> = []
-    for (let i = 0; i < dirParts.length; i++) {
-      segments.push({
-        name: dirParts[i],
-        fullPath: dirParts.slice(0, i + 1).join('/'),
-      })
-    }
-    return segments
+    return parts.slice(0, -1).join('/')
   })()
 
   // 渲染主内容区
@@ -1423,36 +1493,15 @@ const ContentArea: FunctionalComponent<Props> = ({
         />
       )}
 
-      {/* 文件视图面包屑 */}
-      {fileBreadcrumbs && onSelectNode && (
-        <div class="file-breadcrumb">
-          <span
-            class="file-breadcrumb-seg"
-            onClick={() => onSelectNode({ name: (window as typeof window & { __VMD_DIR_NAME__?: string }).__VMD_DIR_NAME__ || '文件库', type: 'folder', path: '', children: tree || [] })}
-          >
-            {(window as typeof window & { __VMD_DIR_NAME__?: string }).__VMD_DIR_NAME__ || '文件库'}
-          </span>
-          {fileBreadcrumbs.map((seg) => (
-            <>
-              <span class="file-breadcrumb-sep">›</span>
-              <span
-                class="file-breadcrumb-seg"
-                onClick={() => {
-                  const node = findNodeByPath(tree || [], seg.fullPath) ?? {
-                    name: seg.name,
-                    type: 'folder' as const,
-                    path: seg.fullPath,
-                  }
-                  onSelectNode(node)
-                }}
-              >
-                {seg.name}
-              </span>
-            </>
-          ))}
-          <span class="file-breadcrumb-sep">›</span>
-          <span class="file-breadcrumb-current">{fileName}</span>
-        </div>
+      {/* 文件视图面包屑（与列模式共用 FolderBreadcrumb 样式与交互） */}
+      {fileDirPath !== null && onSelectNode && (
+        <FolderBreadcrumb
+          path={fileDirPath}
+          rootName={(window as typeof window & { __VMD_DIR_NAME__?: string }).__VMD_DIR_NAME__ || '文件库'}
+          tree={tree || []}
+          leaf={fileName || undefined}
+          onNavigate={(node) => onSelectNode(node)}
+        />
       )}
 
       {renderContent()}

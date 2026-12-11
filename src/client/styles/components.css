@@ -1473,48 +1473,6 @@ video.media-lightbox-media {
 .folder-selection-count { color: var(--text); font-weight: 600; flex: 1; }
 
 /* ================================
-   文件视图面包屑导航
-   ================================ */
-.file-breadcrumb {
-  display: flex; align-items: center; gap: 4px;
-  padding: 6px 16px;
-  font-size: 13px;
-  background: var(--bg-secondary);
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-  flex-wrap: nowrap;
-  overflow: hidden;
-}
-.file-breadcrumb-seg {
-  color: var(--link);
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  border-radius: 4px;
-  padding: 1px 3px;
-  margin: -1px -3px;
-  transition: background 0.1s;
-}
-.file-breadcrumb-seg:hover {
-  background: var(--hover);
-  text-decoration: underline;
-}
-.file-breadcrumb-sep {
-  color: var(--text-muted);
-  flex-shrink: 0;
-  user-select: none;
-}
-.file-breadcrumb-current {
-  color: var(--text);
-  font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex-shrink: 1;
-  min-width: 0;
-}
-
-/* ================================
    移动端 header 更多菜单
    ================================ */
 
@@ -2452,8 +2410,7 @@ video.media-lightbox-media {
   .folder-list-row,
   .folder-card,
   .masonry-tile,
-  .folder-column-row,
-  .file-breadcrumb-seg {
+  .folder-column-row {
     touch-action: manipulation;
   }
 

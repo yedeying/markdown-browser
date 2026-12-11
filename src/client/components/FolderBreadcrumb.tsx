@@ -28,9 +28,11 @@ interface Props {
   rootName: string        // 根目录名称
   onNavigate: (node: FileNode) => void
   tree: FileNode[]
+  /** 尾段：当前文件（文件预览视图用），不可点击，渲染为当前段 */
+  leaf?: string
 }
 
-const FolderBreadcrumb: FunctionalComponent<Props> = ({ path, rootName, onNavigate, tree }) => {
+const FolderBreadcrumb: FunctionalComponent<Props> = ({ path, rootName, onNavigate, tree, leaf }) => {
   const parts = path ? path.split('/') : []
 
   const segments: Array<{ name: string; fullPath: string }> = []
@@ -50,7 +52,7 @@ const FolderBreadcrumb: FunctionalComponent<Props> = ({ path, rootName, onNaviga
     onNavigate({ name: rootName, type: 'folder', path: '', children: tree })
   }
 
-  const isRoot = segments.length === 0
+  const isRoot = segments.length === 0 && !leaf
 
   return (
     <nav class="folder-breadcrumb" data-testid="folder-breadcrumb" aria-label="路径">
@@ -71,7 +73,7 @@ const FolderBreadcrumb: FunctionalComponent<Props> = ({ path, rootName, onNaviga
         </button>
       )}
       {segments.map((seg, i) => {
-        const isLast = i === segments.length - 1
+        const isLast = i === segments.length - 1 && !leaf
         if (isLast) {
           return (
             <span
@@ -96,6 +98,11 @@ const FolderBreadcrumb: FunctionalComponent<Props> = ({ path, rootName, onNaviga
           </button>
         )
       })}
+      {leaf && (
+        <span class="folder-breadcrumb-seg is-current" aria-current="page" title={leaf}>
+          <span class="folder-breadcrumb-label">{leaf}</span>
+        </span>
+      )}
     </nav>
   )
 }
