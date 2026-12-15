@@ -15,7 +15,9 @@ interface Props {
   selected: boolean
   /** 键盘焦点环（网格导航） */
   kbFocus?: boolean
+  ctxTarget?: boolean
   onSelect: (node: FileNode) => void
+  onOpenFile?: (node: FileNode) => void
   selectionProps: SelectionProps
 }
 
@@ -24,7 +26,9 @@ const FolderCard: FunctionalComponent<Props> = ({
   thumbSize,
   selected,
   kbFocus = false,
+  ctxTarget = false,
   onSelect,
+  onOpenFile,
   selectionProps,
 }) => {
   const {
@@ -56,10 +60,15 @@ const FolderCard: FunctionalComponent<Props> = ({
 
   return (
     <div
-      class={`folder-card ${selected ? 'active' : ''} ${isChecked ? 'selected' : ''} ${kbFocus ? 'kb-focus' : ''}`}
+      class={`folder-card ${selected ? 'active' : ''} ${isChecked ? 'selected' : ''} ${kbFocus ? 'kb-focus' : ''} ${ctxTarget ? 'ctx-target' : ''}`}
       style={{ '--thumb-size': `${thumbSize}px` } as Record<string, string>}
       data-path={node.path}
       onClick={handleClick}
+      onDblClick={(e) => {
+        if (node.type !== 'file') return
+        e.stopPropagation()
+        onOpenFile?.(node)
+      }}
       onContextMenu={(e) => { e.stopPropagation(); onContextMenu(node, e as MouseEvent) }}
       {...lpHandlers}
       title={node.name}

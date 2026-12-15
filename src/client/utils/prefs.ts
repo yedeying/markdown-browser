@@ -73,6 +73,9 @@ export const MASONRY_COL_COUNT_MIN = 1
 export const MASONRY_COL_COUNT_MAX = 8
 export const MASONRY_LOAD_CONCURRENCY_MIN = 1
 export const MASONRY_LOAD_CONCURRENCY_MAX = 32
+export const SEARCH_MAX_DEPTH_MIN = 1
+export const SEARCH_MAX_DEPTH_MAX = 20
+export const SEARCH_MAX_DEPTH_DEFAULT = 4
 
 export function clampMasonryColCount(n: number): number {
   if (!Number.isFinite(n)) return 2
@@ -85,6 +88,11 @@ export function clampMasonryLoadConcurrency(n: number): number {
     MASONRY_LOAD_CONCURRENCY_MAX,
     Math.max(MASONRY_LOAD_CONCURRENCY_MIN, Math.round(n)),
   )
+}
+
+export function clampSearchMaxDepth(n: number): number {
+  if (!Number.isFinite(n)) return SEARCH_MAX_DEPTH_DEFAULT
+  return Math.min(SEARCH_MAX_DEPTH_MAX, Math.max(SEARCH_MAX_DEPTH_MIN, Math.round(n)))
 }
 
 export interface PrefValues {
@@ -106,6 +114,7 @@ export interface PrefValues {
   masonryLoadConcurrency: number
   sort: SortPref
   showHidden: boolean
+  searchMaxDepth: number
   editorFontSize: EditorFontSizePref
   sidebarWidth: number
   sidebarCollapsed: boolean
@@ -133,6 +142,7 @@ const STORAGE_KEYS: Record<PrefKey, string> = {
   masonryLoadConcurrency: 'vmd_masonry_load_concurrency',
   sort: SORT_KEY,
   showHidden: SHOW_HIDDEN_KEY,
+  searchMaxDepth: 'vmd_search_max_depth',
   editorFontSize: 'vmd_editor_font_size',
   sidebarWidth: SIDEBAR_WIDTH_KEY,
   sidebarCollapsed: 'vmd_sidebar_collapsed',
@@ -172,6 +182,7 @@ const DEFAULTS: PrefValues = {
   masonryLoadConcurrency: 20,
   sort: { ...DEFAULT_SORT },
   showHidden: false,
+  searchMaxDepth: SEARCH_MAX_DEPTH_DEFAULT,
   editorFontSize: 14,
   sidebarWidth: SIDEBAR_WIDTH_DEFAULT,
   sidebarCollapsed: false,
@@ -281,6 +292,13 @@ function parsePref<K extends PrefKey>(key: K, raw: string | null): PrefValues[K]
       return parseSort(raw) as PrefValues[K]
     case 'showHidden':
       return (raw === '1') as PrefValues[K]
+    case 'searchMaxDepth': {
+      if (raw == null || raw === '') return DEFAULTS.searchMaxDepth as PrefValues[K]
+      const n = Number(raw)
+      return (Number.isFinite(n)
+        ? clampSearchMaxDepth(n)
+        : DEFAULTS.searchMaxDepth) as PrefValues[K]
+    }
     case 'editorFontSize': {
       const n = Number(raw)
       return (EDITOR_FONT_SIZES.includes(n as EditorFontSizePref)
@@ -334,6 +352,9 @@ export function setPref<K extends PrefKey>(key: K, value: PrefValues[K]): void {
   }
   if (key === 'masonryLoadConcurrency') {
     normalized = clampMasonryLoadConcurrency(value as number) as PrefValues[K]
+  }
+  if (key === 'searchMaxDepth') {
+    normalized = clampSearchMaxDepth(value as number) as PrefValues[K]
   }
   if (key === 'sort') {
     normalized = parseSort(JSON.stringify(value)) as PrefValues[K]

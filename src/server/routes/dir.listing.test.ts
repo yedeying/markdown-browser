@@ -1,5 +1,5 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createDirRouter } from './dir.ts'
@@ -104,4 +104,56 @@ test('GET /api/stat distinguishes folder vs file', async () => {
 
   const missing = await app.request('/api/stat?path=nope')
   expect(missing.status).toBe(404)
+})
+
+test('GET /api/files?path=&depth=0 returns direct children sorted, excludes IGNORE_DIRS, and resolves symlinks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vmd-depth0-'))
+  try {
+    mkdirSync(join(dir, 'z-dir'))
+    writeFileSync(join(dir, 'z-dir', 'nested.md'), '# nested\n')
+    mkdirSync(join(dir, 'a-dir'))
+    mkdirSync(join(dir, 'node_modules'))
+    writeFileSync(join(dir, 'node_modules', 'pkg.js'), 'export {}\n')
+    writeFileSync(join(dir, 'b.txt'), 'hello\n')
+    writeFileSync(join(dir, 'a.txt'), 'world\n')
+
+    // symlinks inside base: one to file, one to dir
+    const targetDir = join(dir, 'target-dir')
+    mkdirSync(targetDir)
+    writeFileSync(join(dir, 'real.md'), '# real\n')
+    symlinkSync(join(dir, 'real.md'), join(dir, 'link.md'))
+    symlinkSync(targetDir, join(dir, 'link-dir'))
+
+    const r = createDirRouter(dir, join(dir, '__dist__'), null)
+    try {
+      const res = await r.app.request('/api/files?path=&depth=0')
+      expect(res.status).toBe(200)
+      const nodes = await res.json() as FileNode[]
+
+      // Folders first (sorted), then files (sorted)
+      expect(nodes.map(n => `${n.type}:${n.name}`)).toEqual([
+        'folder:a-dir',
+        'folder:link-dir',
+        'folder:target-dir',
+        'folder:z-dir',
+        'file:a.txt',
+        'file:b.txt',
+        'file:link.md',
+        'file:real.md',
+      ])
+
+      // depth=0 must not attach children on folders
+      for (const n of nodes) {
+        if (n.type === 'folder') {
+          expect(n.children).toBeUndefined()
+        }
+      }
+      // node_modules excluded
+      expect(nodes.some(n => n.name === 'node_modules')).toBe(false)
+    } finally {
+      r.watcher.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

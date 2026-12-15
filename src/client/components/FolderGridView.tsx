@@ -19,7 +19,9 @@ interface Props {
   currentPath: string | null
   /** 键盘焦点（可与当前打开文件不同；网格需 Enter 才打开） */
   focusPath?: string | null
+  ctxTargetPath?: string | null
   onSelect: (node: FileNode) => void
+  onOpenFile?: (node: FileNode) => void
   selectionProps: SelectionProps
   onBgContextMenu?: (e: MouseEvent) => void
   onMarqueeSelect?: (paths: string[], additive: boolean) => void
@@ -32,7 +34,9 @@ const FolderGridView: FunctionalComponent<Props> = ({
   cardSize,
   currentPath,
   focusPath = null,
+  ctxTargetPath = null,
   onSelect,
+  onOpenFile,
   selectionProps,
   onBgContextMenu,
   onMarqueeSelect,
@@ -71,7 +75,9 @@ const FolderGridView: FunctionalComponent<Props> = ({
             thumbSize={thumbSize}
             selected={currentPath === node.path}
             kbFocus={focusPath === node.path}
+            ctxTarget={ctxTargetPath === node.path}
             onSelect={onSelect}
+            onOpenFile={onOpenFile}
             selectionProps={selectionProps}
           />
         ))}

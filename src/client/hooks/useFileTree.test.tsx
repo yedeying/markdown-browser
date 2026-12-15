@@ -182,3 +182,172 @@ test('ensurePathLoaded fetches all missing ancestor levels in parallel and merge
   expect(childNames('a')).toEqual(['b'])
   expect(childNames('a/b')).toEqual(['one.md'])
 })
+
+test('fetchLevel requests depth=0 instead of depth=1', async () => {
+  const urls: string[] = []
+  const baseFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    urls.push(input)
+    return baseFetch(input, init)
+  }) as typeof fetch
+
+  await act(async () => { render(h(Harness, {}), container) })
+  await flush()
+  await act(async () => { await api.loadChildren('a') })
+
+  expect(urls.length).toBeGreaterThanOrEqual(2)
+  for (const u of urls) {
+    const parsed = new URL(u, 'http://x')
+    expect(parsed.searchParams.get('depth')).toBe('0')
+  }
+})
+
+test('ensurePathLoaded reuses prefetched folder children without duplicate request', async () => {
+  const requestedPaths: string[] = []
+  const baseFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    requestedPaths.push(new URL(input, 'http://x').searchParams.get('path') ?? '')
+    return baseFetch(input, init)
+  }) as typeof fetch
+
+  await act(async () => { render(h(Harness, {}), container) })
+  await flush()
+  requestedPaths.length = 0
+
+  let prefetchedChildren: FileNode[] | null = null
+  await act(async () => {
+    prefetchedChildren = await api.fetchDirChildren('a/b')
+  })
+  expect(prefetchedChildren).toEqual([file('a/b/one.md')])
+  expect(requestedPaths).toEqual(['a/b'])
+
+  requestedPaths.length = 0
+  await act(async () => {
+    await api.ensurePathLoaded('a/b', true, new Map([['a/b', prefetchedChildren!]]))
+  })
+
+  expect(requestedPaths).toEqual(['a'])
+  expect(childNames('a')).toEqual(['b'])
+  expect(childNames('a/b')).toEqual(['one.md'])
+})
+
+test('early loadChildren before parent exists does not drop children or block ensurePathLoaded', async () => {
+  await act(async () => { render(h(Harness, {}), container) })
+  await flush()
+
+  // 在父目录 'a' 尚未加载前提前调用 loadChildren('a/b')
+  await act(async () => { await api.loadChildren('a/b') })
+  expect(childNames('a')).toEqual([])
+
+  // 后续深链加载仍应成功补齐 'a' 与 'a/b' 的子节点
+  await act(async () => { await api.ensurePathLoaded('a/b/one.md', true) })
+  expect(childNames('a')).toEqual(['b'])
+  expect(childNames('a/b')).toEqual(['one.md'])
+})
+
+test('ensurePathLoaded right after refresh starts still loads ancestor and target dirs', async () => {
+  let releaseRoot!: () => void
+  const rootGate = new Promise<void>((r) => { releaseRoot = r })
+  const baseFetch = globalThis.fetch
+
+  await act(async () => { render(h(Harness, {}), container) })
+  await flush()
+
+  // Start a new full refresh whose root response is held back
+  let gateActive = true
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    const p = new URL(input, 'http://x').searchParams.get('path') ?? ''
+    if (p === '' && gateActive) {
+      gateActive = false
+      await rootGate
+    }
+    return baseFetch(input, init)
+  }) as typeof fetch
+
+  let refreshPromise!: Promise<void>
+  let ensurePromise!: Promise<void>
+  await act(async () => {
+    refreshPromise = api.refresh()
+    ensurePromise = api.ensurePathLoaded('a/b', true)
+  })
+
+  releaseRoot()
+  await act(async () => {
+    await Promise.all([refreshPromise, ensurePromise])
+  })
+
+  expect(childNames('a')).toEqual(['b'])
+  expect(childNames('a/b')).toEqual(['one.md'])
+})
+
+test('fetchDirChildren on shared ancestor does not invalidate concurrent ensurePathLoaded for anchor', async () => {
+  await act(async () => { render(h(Harness, {}), container) })
+  await flush()
+
+  let releaseA!: () => void
+  const gateA = new Promise<void>((r) => { releaseA = r })
+  const baseFetch = globalThis.fetch
+  let firstA = true
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    const p = new URL(input, 'http://x').searchParams.get('path') ?? ''
+    if (p === 'a' && firstA) {
+      firstA = false
+      await gateA
+    }
+    return baseFetch(input, init)
+  }) as typeof fetch
+
+  let ensurePromise!: Promise<void>
+  let outsideFetchPromise!: Promise<FileNode[] | null>
+  await act(async () => {
+    ensurePromise = api.ensurePathLoaded('a/b', true)
+    outsideFetchPromise = api.fetchDirChildren('a')
+  })
+
+  releaseA()
+  let outsideChildren: FileNode[] | null = null
+  await act(async () => {
+    const [, children] = await Promise.all([ensurePromise, outsideFetchPromise])
+    outsideChildren = children
+  })
+
+  expect(outsideChildren).toEqual([folder('a/b')])
+  expect(childNames('a')).toEqual(['b'])
+  expect(childNames('a/b')).toEqual(['one.md'])
+})
+
+test('ensurePathLoaded refetches ancestor if inflight promise resolves to null and does not falsely mark loaded', async () => {
+  await act(async () => { render(h(Harness, {}), container) })
+  await flush()
+
+  let releaseFailedA!: () => void
+  const failedGate = new Promise<void>((r) => { releaseFailedA = r })
+  const baseFetch = globalThis.fetch
+  let failFirstA = true
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    const p = new URL(input, 'http://x').searchParams.get('path') ?? ''
+    if (p === 'a' && failFirstA) {
+      failFirstA = false
+      await failedGate
+      return new Response('err', { status: 500 })
+    }
+    return baseFetch(input, init)
+  }) as typeof fetch
+
+  let prefetchPromise!: Promise<FileNode[] | null>
+  let ensurePromise!: Promise<void>
+  await act(async () => {
+    prefetchPromise = api.fetchDirChildren('a')
+    ensurePromise = api.ensurePathLoaded('a/b', true)
+  })
+
+  releaseFailedA()
+  await act(async () => {
+    const [prefetched] = await Promise.all([prefetchPromise, ensurePromise])
+    expect(prefetched).toBeNull()
+  })
+
+  // Retry succeeds and both ancestor and anchor children are attached
+  expect(childNames('a')).toEqual(['b'])
+  expect(childNames('a/b')).toEqual(['one.md'])
+})

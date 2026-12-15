@@ -1,5 +1,6 @@
-import type { FunctionalComponent } from 'preact'
+import type { FunctionalComponent, Ref } from 'preact'
 import type { SearchType } from '../hooks/useSearch.js'
+import Icon from './ui/Icon.js'
 
 interface Props {
   query: string
@@ -7,6 +8,7 @@ interface Props {
   searchType: SearchType
   onTypeChange: (t: SearchType) => void
   loading?: boolean
+  inputRef?: Ref<HTMLInputElement>
 }
 
 const SearchBar: FunctionalComponent<Props> = ({
@@ -15,16 +17,40 @@ const SearchBar: FunctionalComponent<Props> = ({
   searchType,
   onTypeChange,
   loading,
+  inputRef,
 }) => {
   return (
     <div class="search-container">
-      <input
-        type="text"
-        class="search-input"
-        placeholder={searchType === 'name' ? '搜索文件名...' : '全文搜索...'}
-        value={query}
-        onInput={(e) => onQueryChange((e.target as HTMLInputElement).value)}
-      />
+      <div class="search-input-wrap">
+        <input
+          ref={inputRef}
+          type="text"
+          class="search-input"
+          data-testid="search-input"
+          placeholder={searchType === 'name' ? '搜索文件名 (⌘P)...' : '全文搜索...'}
+          value={query}
+          onInput={(e) => onQueryChange((e.target as HTMLInputElement).value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              onQueryChange('')
+              ;(e.target as HTMLInputElement).blur()
+            }
+          }}
+        />
+        {query && (
+          <button
+            type="button"
+            class="search-clear-btn"
+            data-testid="search-clear-btn"
+            aria-label="清空搜索"
+            title="清空搜索"
+            onClick={() => onQueryChange('')}
+          >
+            <Icon name="x" size={13} aria-hidden="true" />
+          </button>
+        )}
+      </div>
       <button
         class={`btn search-type-btn ${searchType === 'content' ? 'active' : ''}`}
         onClick={() => onTypeChange(searchType === 'name' ? 'content' : 'name')}

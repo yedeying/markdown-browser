@@ -13,7 +13,9 @@ interface Props {
   /** 已按 sortField/sortOrder 排序、按 showHidden 过滤过的节点（由 FolderView 统一处理） */
   nodes: FileNode[]
   currentPath: string | null
+  ctxTargetPath?: string | null
   onSelect: (node: FileNode) => void
+  onOpenFile?: (node: FileNode) => void
   selectionProps: SelectionProps
   /** 空白区域右键（无目标：新建/粘贴） */
   onBgContextMenu?: (e: MouseEvent) => void
@@ -26,7 +28,9 @@ interface Props {
 const FolderListView: FunctionalComponent<Props> = ({
   nodes,
   currentPath,
+  ctxTargetPath = null,
   onSelect,
+  onOpenFile,
   selectionProps,
   onBgContextMenu,
   onMarqueeSelect,
@@ -112,9 +116,14 @@ const FolderListView: FunctionalComponent<Props> = ({
         return (
           <div
             key={node.path}
-            class={`folder-list-row ${currentPath === node.path ? 'active' : ''} ${isSelected ? 'selected' : ''} ${showCb ? 'has-checkbox' : ''}`}
+            class={`folder-list-row ${currentPath === node.path ? 'active' : ''} ${isSelected ? 'selected' : ''} ${ctxTargetPath === node.path ? 'ctx-target' : ''} ${showCb ? 'has-checkbox' : ''}`}
             data-path={node.path}
             onClick={(e) => handleRowClick(node, e as MouseEvent)}
+            onDblClick={(e) => {
+              if (node.type !== 'file') return
+              e.stopPropagation()
+              onOpenFile?.(node)
+            }}
             onContextMenu={(e) => { e.stopPropagation(); onContextMenu(node, e as MouseEvent) }}
             {...lpHandlers}
             title={node.name}

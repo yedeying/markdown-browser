@@ -52,6 +52,8 @@ import {
   PanelRightClose,
   PanelRightOpen,
   ArrowUp,
+  Anchor,
+  Search,
 } from 'lucide-preact'
 
 export type IconName =
@@ -108,6 +110,8 @@ export type IconName =
   | 'panel-right-close'
   | 'panel-right-open'
   | 'arrow-up'
+  | 'anchor'
+  | 'search'
 
 const ICONS = {
   folder: Folder,
@@ -163,6 +167,8 @@ const ICONS = {
   'panel-right-close': PanelRightClose,
   'panel-right-open': PanelRightOpen,
   'arrow-up': ArrowUp,
+  anchor: Anchor,
+  search: Search,
 } as const
 
 interface Props {

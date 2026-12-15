@@ -60,6 +60,14 @@ interface FileTreeProps {
   /** 根注入：实时高亮路径（子树只读） */
   cursorPath?: string | null
   onMoveCursor?: (path: string) => void
+  /** 锚点目录路径（非空时仅将此路径作为树根，不向上展开外层大目录） */
+  basePath?: string
+  /** 节点右键菜单 */
+  onContextMenu?: (node: FileNode, e: MouseEvent) => void
+  /** 当前右键菜单高亮目标路径 */
+  ctxTargetPath?: string | null
+  /** 双击文件直接打开（默认回落到 onSelect） */
+  onOpenFile?: (node: FileNode) => void
 }
 
 function isSpaceKey(e: KeyboardEvent): boolean {
@@ -79,6 +87,10 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
   onToggleFolder: onToggleFolderProp,
   cursorPath: cursorPathProp,
   onMoveCursor: onMoveCursorProp,
+  basePath = '',
+  onContextMenu,
+  ctxTargetPath = null,
+  onOpenFile,
 }, ref) => {
   // 仅根实例持有展开态；子树通过 props 共享，避免「键盘已展开、UI 仍折叠」
   const [expandedLocal, setExpandedLocal] = useState<Set<string>>(loadExpanded)
@@ -137,8 +149,13 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
   onExpandedChangeRef.current = onExpandedChange
   useEffect(() => {
     if (level !== 0) return
-    onExpandedChangeRef.current?.([...expanded])
-  }, [level, expanded])
+    const all = [...expanded]
+    if (basePath) {
+      onExpandedChangeRef.current?.([basePath, ...all.filter((p) => p.startsWith(basePath + '/'))])
+    } else {
+      onExpandedChangeRef.current?.(all)
+    }
+  }, [level, expanded, basePath])
 
   const toggleFolder = useCallback((node: FileNode) => {
     if (onToggleFolderProp) {
@@ -195,7 +212,11 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
     prevAutoExpandPathRef.current = currentPath
 
     if (!currentPath) return
-    const parts = currentPath.split('/')
+    if (basePath && !currentPath.startsWith(basePath + '/')) return
+
+    const parts = basePath
+      ? currentPath.slice(basePath.length + 1).split('/')
+      : currentPath.split('/')
     if (parts.length <= 1) return
 
     // 上移或同路径：不强制展开（否则会把 ← 刚折叠的目录立刻加回）
@@ -203,7 +224,7 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
 
     const next = new Set(expandedRef.current)
     let changed = false
-    let path = ''
+    let path = basePath
     const toLoad: string[] = []
     for (let i = 0; i < parts.length - 1; i++) {
       path = path ? `${path}/${parts[i]}` : parts[i]
@@ -217,7 +238,7 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
     if (!changed) return
     applyExpanded(next)
     for (const p of toLoad) onExpandRef.current?.(p)
-  }, [currentPath, level, applyExpanded])
+  }, [currentPath, level, applyExpanded, basePath])
 
   /**
    * 兜底懒加载：渲染出骨架屏的展开目录，补发一次 onExpand。
@@ -317,13 +338,20 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
         setNavFocus('tree')
 
         const goRoot = () => {
-          const root: FileNode = {
-            name: window.__VMD_DIR_NAME__ || '文件库',
-            type: 'folder',
-            path: '',
-            children: nodesRef.current,
-          }
-          moveCursor('')
+          const root: FileNode = basePath
+            ? {
+                name: basePath.split('/').pop() || basePath,
+                type: 'folder',
+                path: basePath,
+                children: nodesRef.current,
+              }
+            : {
+                name: window.__VMD_DIR_NAME__ || '文件库',
+                type: 'folder',
+                path: '',
+                children: nodesRef.current,
+              }
+          moveCursor(basePath)
           onSelect(root)
           requestAnimationFrame(() => {
             scrollNavTarget(document.querySelector('.sidebar-root-row'))
@@ -338,10 +366,11 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
         }
 
         const parent = parentPath(cur.path)
+        const isRootParent = parent === '' || (!!basePath && parent === basePath)
         if (cur.type === 'folder' && expandedRef.current.has(cur.path)) {
           const toCollapse = cur
           if (parent === null) return
-          if (parent === '') goRoot()
+          if (isRootParent) goRoot()
           else {
             const parentNode = findNodeByPath(nodesRef.current, parent)
             if (parentNode) goNode(parentNode)
@@ -352,7 +381,7 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
 
         // 子项 / 已折叠目录：先回到父级，再折叠父级
         if (parent === null) return
-        if (parent === '') {
+        if (isRootParent) {
           goRoot()
           return
         }
@@ -383,7 +412,7 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
 
     window.addEventListener('keydown', handler, true)
     return () => window.removeEventListener('keydown', handler, true)
-  }, [level, mobileMode, searchResults, onSelect, toggleFolder, collapseFolder, moveCursor])
+  }, [level, mobileMode, searchResults, onSelect, toggleFolder, collapseFolder, moveCursor, basePath])
 
   const matchPaths = searchResults
     ? new Set(searchResults.map(r => r.filePath))
@@ -417,17 +446,23 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
             }
           }
           const displayNode = compactChain[compactChain.length - 1]
+          const isCtxTarget = ctxTargetPath != null && (ctxTargetPath === node.path || ctxTargetPath === displayNode.path)
 
           return (
             <div key={node.path} class="tree-item">
               <div
-                class={`folder-row ${isActive ? 'active' : ''}`}
+                class={`folder-row ${isActive ? 'active' : ''} ${isCtxTarget ? 'ctx-target' : ''}`}
                 style={{ marginLeft: `${level * 12}px` }}
                 data-testid={`tree-node-${node.path.replace(/\//g, '-')}`}
                 data-path={node.path}
                 onClick={() => {
                   moveCursor(node.path)
                   onSelect(node)
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  onContextMenu?.(displayNode, e as MouseEvent)
                 }}
               >
                 <span
@@ -449,6 +484,11 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
                           e.stopPropagation()
                           moveCursor(n.path)
                           onSelect(n)
+                        } : undefined}
+                        onContextMenu={i > 0 ? (e) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          onContextMenu?.(n, e as MouseEvent)
                         } : undefined}
                         class={i > 0 ? 'compact-seg' : ''}
                       >{n.name}</span>
@@ -489,6 +529,9 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
                       onToggleFolder={toggleFolder}
                       cursorPath={cursorPath}
                       onMoveCursor={moveCursor}
+                      onContextMenu={onContextMenu}
+                      ctxTargetPath={ctxTargetPath}
+                      onOpenFile={onOpenFile}
                     />
                   )}
                 </div>
@@ -502,13 +545,22 @@ const FileTree = forwardRef<FileTreeHandle, FileTreeProps>(({
         return (
           <div
             key={node.path}
-            class={`file-row ${cursorPath === node.path ? 'active' : ''}`}
+            class={`file-row ${cursorPath === node.path ? 'active' : ''} ${ctxTargetPath === node.path ? 'ctx-target' : ''}`}
             style={{ marginLeft: `${level * 12}px` }}
             data-testid={`tree-node-${node.path.replace(/\//g, '-')}`}
             data-path={node.path}
             onClick={() => {
               moveCursor(node.path)
               onSelect(node)
+            }}
+            onDblClick={() => {
+              moveCursor(node.path)
+              ;(onOpenFile ?? onSelect)(node)
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              onContextMenu?.(node, e as MouseEvent)
             }}
           >
             <Icon name={getFileIconName(node.name)} size={15} class="file-icon" aria-hidden="true" />

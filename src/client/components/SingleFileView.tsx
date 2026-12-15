@@ -55,7 +55,16 @@ const SingleFileView: FunctionalComponent<Props> = ({ theme }) => {
     }
   }, [loadContent])
 
-  const connected = useSSE('/api/watch', handleSSEEvent)
+  const handleSSEReconnect = useCallback(() => {
+    const path = fileNameRef.current
+    if (path) {
+      window.dispatchEvent(new CustomEvent('vmd:file-reload', { detail: { path, reconnect: true } }))
+    } else {
+      void loadContent()
+    }
+  }, [loadContent])
+
+  const connected = useSSE('/api/watch', handleSSEEvent, handleSSEReconnect)
 
   const handleSave = useCallback(async (_path: string, text: string): Promise<boolean> => {
     try {

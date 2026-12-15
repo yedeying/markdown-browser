@@ -13,14 +13,36 @@ export function useSSE(
   onReconnectRef.current = onReconnect
 
   useEffect(() => {
-    let es: EventSource
-    let retryTimer: ReturnType<typeof setTimeout>
+    let es: EventSource | null = null
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    let disposed = false
+    let unloading = false
     let hasConnectedOnce = false
 
-    function connect() {
-      es = new EventSource(url)
+    const isHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden'
 
-      es.onopen = () => {
+    function disconnect() {
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer)
+        retryTimer = undefined
+      }
+      if (es) {
+        const current = es
+        es = null
+        current.close()
+      }
+      setConnected(false)
+    }
+
+    function connect() {
+      if (disposed || unloading || es || isHidden()) return
+
+      const source = new EventSource(url)
+      es = source
+
+      source.onopen = () => {
+        if (disposed || es !== source) return
         setConnected(true)
         if (hasConnectedOnce) {
           onReconnectRef.current?.()
@@ -29,7 +51,7 @@ export function useSSE(
         }
       }
 
-      es.onmessage = (e) => {
+      source.onmessage = (e) => {
         try {
           const event = JSON.parse(e.data) as WatchEvent
           onEventRef.current(event)
@@ -38,19 +60,51 @@ export function useSSE(
         }
       }
 
-      es.onerror = () => {
+      source.onerror = () => {
+        if (es !== source) return
+        es = null
+        source.close()
         setConnected(false)
-        es.close()
-        // 3s 后重连
-        retryTimer = setTimeout(connect, 3000)
+        // 仅在页面活跃且非卸载阶段重连，避免后台标签或刷新期间占用 HTTP/1.1 连接池
+        if (!disposed && !unloading && !isHidden()) {
+          retryTimer = setTimeout(connect, 3000)
+        }
       }
     }
+
+    const onVisibilityChange = () => {
+      if (isHidden()) {
+        disconnect()
+      } else {
+        unloading = false
+        connect()
+      }
+    }
+
+    const onUnload = () => {
+      unloading = true
+      disconnect()
+    }
+
+    const onPageShow = () => {
+      unloading = false
+      if (!isHidden()) connect()
+    }
+
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('beforeunload', onUnload)
+    window.addEventListener('pagehide', onUnload)
+    window.addEventListener('pageshow', onPageShow)
 
     connect()
 
     return () => {
-      clearTimeout(retryTimer)
-      es?.close()
+      disposed = true
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('beforeunload', onUnload)
+      window.removeEventListener('pagehide', onUnload)
+      window.removeEventListener('pageshow', onPageShow)
+      disconnect()
     }
   }, [url])
 

@@ -14,9 +14,11 @@ import MountLanding from './components/MountLanding.js'
 import AdminPanel from './components/AdminPanel.js'
 import MountSelector from './components/MountSelector.js'
 import SettingsDialog from './components/SettingsDialog.js'
+import QuickOpenModal from './components/QuickOpenModal.js'
 import { watchUrl, fetchPathStat, syncWatchedDirs, getSharePrefix } from './utils/fsApi.js'
 import { revealHiddenForPath, isHiddenPath } from './utils/hiddenFiles.js'
 import { getPref, getShowHidden, setPref, setShowHidden, subscribePref } from './utils/prefs.js'
+import { isOverlayBlocking } from './utils/keyboardNav.js'
 import type { FileNode, WatchEvent } from '../types.js'
 import type { ClipboardState } from './components/FolderView.js'
 import { clientPerfLog } from './utils/perfLog.js'
@@ -184,9 +186,9 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
   const stripPrefix = (pathname: string) => {
     let raw = pathname
     if (urlPrefix && raw.startsWith(urlPrefix)) {
-      raw = raw.slice(urlPrefix.length).replace(/^\/+/, '')
+      raw = raw.slice(urlPrefix.length).replace(/^\/+|\/+$/g, '')
     } else {
-      raw = raw.replace(/^\/+/, '')
+      raw = raw.replace(/^\/+|\/+$/g, '')
     }
     // window.location.pathname 保持浏览器 URL 编码（中文 → %E9...），
     // 若不先解码，后续 loadFile 的 encodeURI 会二次编码（% → %25），
@@ -198,10 +200,22 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
     }
   }
 
-  // 隐藏文件显隐：与 usePref 等价；直链含隐藏段时同步打开开关，
+  // 左侧目录树锚点（relativePoint）：按挂载/分享前缀隔离持久化
+  const relativePointKey = `vmd_relative_point:${urlPrefix || 'default'}`
+  const initialAnchor = useMemo(() => {
+    try {
+      const saved = localStorage.getItem(relativePointKey)
+      return saved || null
+    } catch {
+      return null
+    }
+  }, [relativePointKey])
+
+  // 隐藏文件显隐：与 usePref 等价；直链或已保存锚点含隐藏段时同步打开开关，
   // 让首轮列表就带上 showHidden=1，树和面包屑能看见当前位置。
   const [showHidden, setShowHiddenState] = useState(() => {
     revealHiddenForPath(stripPrefix(window.location.pathname))
+    if (initialAnchor) revealHiddenForPath(initialAnchor)
     return getShowHidden()
   })
   useEffect(() => subscribePref('showHidden', setShowHiddenState), [])
@@ -209,9 +223,22 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
     setShowHidden(!showHidden)
   }, [showHidden])
 
-  const { tree, loading: treeLoading, childErrors, refresh, loadChildren, ensurePathLoaded, checkAndRefreshDirs } = useFileTree(showHidden)
+  const [relativePoint, setRelativePointState] = useState<string | null>(initialAnchor)
+
+  const { tree, loading: treeLoading, error: treeError, childErrors, refresh, loadChildren, fetchDirChildren, ensurePathLoaded, checkAndRefreshDirs } = useFileTree(showHidden)
   const { content, loadedPath, loading, error, currentPath, loadFile, selectFile, saveFile, setContentForPath } = useFileContent()
-  const { query, setQuery, searchType, setSearchType, results, loading: searchLoading } = useSearch(tree, showHidden)
+  const {
+    query,
+    setQuery,
+    searchType,
+    setSearchType,
+    results,
+    loading: searchLoading,
+    truncatedByDepth,
+    deepMode,
+    triggerDeepSearch,
+  } = useSearch(tree, showHidden, relativePoint)
+  const searchInputRef = useRef<HTMLInputElement>(null)
 
   // 每个标签页固定一个 clientId，用于 SSE 会话绑定与可视目录显式 watch 同步
   const watchClientId = useMemo(() => {
@@ -243,9 +270,60 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
+  // Cmd/Ctrl + P 快捷键打开 IDE 式全局文件快速搜索
+  const [quickOpen, setQuickOpen] = useState(false)
+  const quickOpenRef = useRef(quickOpen)
+  quickOpenRef.current = quickOpen
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p') {
+        if (isOverlayBlocking() && !quickOpenRef.current) return
+        e.preventDefault()
+        e.stopPropagation()
+        setQuickOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [])
+
   const [settingsOpen, setSettingsOpen] = useState(false)
   // 剪贴板（跨文件夹复制/剪切）
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null)
+  const setRelativePoint = useCallback((path: string | null) => {
+    const normalized = path ? path.replace(/^\/+|\/+$/g, '') : null
+    setRelativePointState(normalized || null)
+    try {
+      if (normalized) localStorage.setItem(relativePointKey, normalized)
+      else localStorage.removeItem(relativePointKey)
+    } catch { /* ignore */ }
+    if (normalized) {
+      revealHiddenForPath(normalized)
+      void ensurePathLoaded(normalized, true)
+    }
+  }, [relativePointKey, ensurePathLoaded])
+
+  // 刷新或切换 showHidden 后确保锚点目录节点及其子层已加载
+  useEffect(() => {
+    if (!relativePoint) return
+    revealHiddenForPath(relativePoint)
+    void ensurePathLoaded(relativePoint, true)
+  }, [relativePoint, showHidden, ensurePathLoaded])
+
+  // 锚点或祖先目录加载失败时透传错误给 Sidebar，避免骨架屏一直转圈
+  const anchorError = useMemo(() => {
+    if (!relativePoint) return null
+    if (treeError) return treeError
+    if (childErrors['']) return childErrors['']
+    const parts = relativePoint.split('/').filter(Boolean)
+    let cur = ''
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part
+      if (childErrors[cur]) return childErrors[cur]
+    }
+    return null
+  }, [relativePoint, treeError, childErrors])
+
   // 应用内导航栈（手势前进/后退，不依赖浏览器历史，避免退到登录页）
   const navStackRef = useRef<FileNode[]>([])
   const navIndexRef = useRef<number>(-1)
@@ -255,6 +333,7 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
   // 当前界面真正可视/活跃的目录集合（根目录 + 侧栏已展开目录 + 当前选中目录/当前文件父目录）
   const visibleWatchDirs = useMemo(() => {
     const set = new Set<string>([''])
+    if (relativePoint) set.add(relativePoint)
     for (const p of expandedFolders) set.add(p)
     if (selectedNode?.type === 'folder') {
       set.add(selectedNode.path)
@@ -267,7 +346,7 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
       set.add(idx === -1 ? '' : currentPath.slice(0, idx))
     }
     return [...set]
-  }, [expandedFolders, selectedNode, currentPath])
+  }, [expandedFolders, selectedNode, currentPath, relativePoint])
 
   const visibleWatchDirsRef = useRef<string[]>(visibleWatchDirs)
   visibleWatchDirsRef.current = visibleWatchDirs
@@ -276,14 +355,17 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
 
   const handleSSEEvent = useCallback((event: WatchEvent) => {
     if (event.type === 'tree-change') {
-      refresh(event.affectedPath)
+      const p = refresh(event.affectedPath)
+      if (event.affectedPath === undefined && relativePoint) {
+        void p.then(() => ensurePathLoaded(relativePoint, true))
+      }
     } else if (event.type === 'reload' && currentPath) {
       // 精准匹配：携带 path 时仅在命中当前打开文件才重载，避免无关文件变更触发刷新
       if (!event.path || event.path === currentPath) {
         window.dispatchEvent(new CustomEvent('vmd:file-reload', { detail: { path: currentPath } }))
       }
     }
-  }, [currentPath, refresh])
+  }, [currentPath, refresh, relativePoint, ensurePathLoaded])
 
   const handleSSEReconnect = useCallback(() => {
     const dirs = visibleWatchDirsRef.current
@@ -455,13 +537,14 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
         return
       }
 
-      // 乐观并行：带扩展名的 URL 立即启动文件正文/媒体加载，与 /api/stat 和目录树并行执行
+      // 乐观并行：带扩展名的 URL 立即启动文件正文/媒体加载，与 /api/stat 并行执行
       const optimisticFile = looksLikeFilePath(path)
+      let filePromise: Promise<boolean> | null = null
       if (optimisticFile) {
         const baseName = path.split('/').pop() || path
         clientPerfLog('deepLink:optimistic-file', { path })
         setSelectedNode({ name: baseName, type: 'file', path })
-        selectFile(path)
+        filePromise = selectFile(path)
         window.history.replaceState({ path, isFolder: false }, '', buildUrl(path))
       }
 
@@ -479,16 +562,23 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
 
       clientPerfLog('deepLink:stat', { path, type: stat.type })
       if (stat.type === 'folder') {
-        await ensurePathLoaded(path, true)
-        if (gen !== navGenRef.current) return
+        // 先直出当前目标目录视图，再拉取自身子节点，最后后台补齐祖先树（避免被祖先链阻塞）
         setSelectedNode({ name: stat.name, type: 'folder', path })
         window.history.replaceState({ path, isFolder: true }, '', buildUrl(path))
+        const children = await fetchDirChildren(path)
+        if (gen !== navGenRef.current) return
+        if (children) {
+          setSelectedNode({ name: stat.name, type: 'folder', path, children })
+        }
+        void ensurePathLoaded(path, true, children ? new Map([[path, children]]) : undefined)
       } else {
         if (!optimisticFile) {
           setSelectedNode({ name: stat.name, type: 'file', path })
-          selectFile(path)
+          filePromise = selectFile(path)
           window.history.replaceState({ path, isFolder: false }, '', buildUrl(path))
         }
+        if (filePromise) await filePromise
+        if (gen !== navGenRef.current) return
         void ensurePathLoaded(path, false)
       }
     })()
@@ -549,7 +639,7 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
       <div class="app-layout">
         <Sidebar
           tree={tree}
-          currentPath={selectedNode?.path ?? null}
+          currentPath={selectedNode?.path ?? stripPrefix(window.location.pathname)}
           onSelect={handleSelect}
           onExpandFolder={(path) => loadChildren(path)}
           onExpandedFoldersChange={setExpandedFolders}
@@ -566,6 +656,20 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
           treeLoading={treeLoading}
           showHidden={showHidden}
           onToggleShowHidden={handleToggleShowHidden}
+          relativePoint={relativePoint}
+          anchorError={anchorError}
+          onSetRelativePoint={(p) => setRelativePoint(p)}
+          onClearRelativePoint={() => setRelativePoint(null)}
+          clipboard={clipboard}
+          onCopy={(nodes) => setClipboard({ nodes, mode: 'copy' })}
+          onCut={(nodes) => setClipboard({ nodes, mode: 'cut' })}
+          onClearClipboard={() => setClipboard(null)}
+          shareMode={!!window.__VMD_SHARE_TOKEN__}
+          onRefreshDir={(p) => { void loadChildren(p, true) }}
+          searchInputRef={searchInputRef}
+          searchTruncatedByDepth={truncatedByDepth}
+          searchDeepMode={deepMode}
+          onDeepSearch={triggerDeepSearch}
           headerExtra={
             mountAlias ? (
               <MountSelector
@@ -597,11 +701,19 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
             themeToggle={<ThemeToggle theme={theme} onToggle={onThemeToggle} />}
             onOpenSettings={() => setSettingsOpen(true)}
           selectedNode={
-            // 始终用 tree 上的最新节点渲染文件夹，避免 mkdir/SSE 后 selectedNode 快照 children 过期
+            // 始终用 tree 上的最新节点渲染文件夹，避免 mkdir/SSE 后 selectedNode 快照 children 过期；
+            // 若树上节点尚未挂载 children 而直链已预取 children，则保留已预取的 children
             selectedNode?.type === 'folder'
               ? (selectedNode.path === ''
                 ? makeRootNode(tree, dirName)
-                : (findNodeByPath(tree, selectedNode.path) ?? selectedNode))
+                : (() => {
+                    const treeNode = findNodeByPath(tree, selectedNode.path)
+                    if (!treeNode) return selectedNode
+                    if (treeNode.children == null && selectedNode.children != null) {
+                      return { ...treeNode, children: selectedNode.children }
+                    }
+                    return treeNode
+                  })())
               : selectedNode
           }
           tree={tree}
@@ -629,6 +741,14 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
           mountConfigurable={!window.__VMD_SHARE_TOKEN__}
         />
       )}
+      <QuickOpenModal
+        open={quickOpen}
+        onClose={() => setQuickOpen(false)}
+        onSelectFile={handleSelect}
+        showHidden={showHidden}
+        relativePoint={relativePoint}
+        dirName={dirName}
+      />
     </>
   )
 }

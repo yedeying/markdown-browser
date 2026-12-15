@@ -244,3 +244,19 @@ test('legacy wrapper functions stay compatible with the typed store', () => {
   expect(getPref('sort')).toEqual({ field: 'type', order: 'desc' })
   expect(getPref('showHidden')).toBe(true)
 })
+
+test('searchMaxDepth defaults to 4, persists, and clamps to [1, 20]', () => {
+  expect(getPref('searchMaxDepth')).toBe(4)
+
+  setPref('searchMaxDepth', 6)
+  expect(getPref('searchMaxDepth')).toBe(6)
+
+  setPref('searchMaxDepth', 0)
+  expect(getPref('searchMaxDepth')).toBe(1)
+
+  setPref('searchMaxDepth', 99)
+  expect(getPref('searchMaxDepth')).toBe(20)
+
+  localStorage.setItem('vmd_search_max_depth', 'bad')
+  expect(getPref('searchMaxDepth')).toBe(4)
+})

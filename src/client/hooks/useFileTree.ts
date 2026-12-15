@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
 import type { FileNode } from '../../types.js'
 import { apiFetch, withHidden, checkDirsMtime } from '../utils/fsApi.js'
 import { clientPerfLog, clientPerfTimed } from '../utils/perfLog.js'
+import { findNodeByPath } from '../utils/treeNode.js'
 import { patchChildren } from '../utils/treePatch.js'
 
 /**
@@ -20,8 +21,10 @@ export function useFileTree(showHidden = false) {
   const [childErrors, setChildErrors] = useState<Record<string, string>>({})
   // 已加载 children 的路径集合（path='' 代表根）
   const loadedRef = useRef<Set<string>>(new Set())
-  // 正在加载的路径，避免重复请求
-  const inflightRef = useRef<Map<string, Promise<void>>>(new Map())
+  const treeRef = useRef<FileNode[]>(tree)
+  treeRef.current = tree
+  // 正在加载的路径，避免重复请求；resolve 为拉取到的子节点（失败/过期为 null）
+  const inflightRef = useRef<Map<string, Promise<FileNode[] | null>>>(new Map())
   /** 每路径世代：晚到的响应不得写回 tree（含与 refresh 并行） */
   const fetchGenRef = useRef<Map<string, number>>(new Map())
   /** 全局刷新世代：showHidden 切换/全量 refresh 时递增，使所有在飞子目录请求全部失效 */
@@ -33,8 +36,8 @@ export function useFileTree(showHidden = false) {
   const fetchLevel = useCallback(async (path: string): Promise<FileNode[]> => {
     const t0 = performance.now()
     const q = path
-      ? `/api/files?path=${encodeURIComponent(path)}&depth=1`
-      : `/api/files?path=&depth=1`
+      ? `/api/files?path=${encodeURIComponent(path)}&depth=0`
+      : `/api/files?path=&depth=0`
     const res = await apiFetch(withHidden(q, showHidden))
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const data = await res.json() as FileNode[]
@@ -52,6 +55,34 @@ export function useFileTree(showHidden = false) {
   }
 
   /**
+   * 仅拉取指定目录下一层节点（带 inflight 去重），不直接写 tree。
+   * 供深链文件夹首屏直出使用，避免等待祖先链加载。
+   * 不递增 fetchGen，以免误杀共享祖先上的并发 ensurePathLoaded 请求。
+   */
+  const fetchDirChildren = useCallback(async (path: string): Promise<FileNode[] | null> => {
+    const existing = inflightRef.current.get(path)
+    if (existing) return existing
+
+    const epoch = epochRef.current
+    let promise!: Promise<FileNode[] | null>
+    promise = (async () => {
+      try {
+        const children = await fetchLevel(path)
+        if (epochRef.current !== epoch) return null
+        return children
+      } catch {
+        return null
+      } finally {
+        if (inflightRef.current.get(path) === promise) {
+          inflightRef.current.delete(path)
+        }
+      }
+    })()
+    inflightRef.current.set(path, promise)
+    return promise
+  }, [fetchLevel])
+
+  /**
    * 加载指定路径下一层并合并到 tree；已加载过则不重复。
    * force=true 用于 mkdir/touch/失败重试：使在飞请求过期并重新拉取。
    */
@@ -64,7 +95,10 @@ export function useFileTree(showHidden = false) {
       if (!force) return
       // force：并入的请求可能是 mutation 前的空列表；结束后若仍无在飞则再拉一次
       const again = inflightRef.current.get(path)
-      if (again) return again
+      if (again) {
+        await again
+        return
+      }
     } else if (!force && loadedRef.current.has(path)) {
       return
     }
@@ -73,7 +107,7 @@ export function useFileTree(showHidden = false) {
     const gen = bumpGen(path)
     const epoch = epochRef.current
 
-    let promise!: Promise<void>
+    let promise!: Promise<FileNode[] | null>
     promise = (async () => {
       const t0 = performance.now()
       clientPerfLog('loadChildren:start', { path: path || '(root)', force, gen })
@@ -81,10 +115,21 @@ export function useFileTree(showHidden = false) {
         const children = await fetchLevel(path)
         if (epochRef.current !== epoch || fetchGenRef.current.get(path) !== gen) {
           clientPerfLog('loadChildren:stale', { path: path || '(root)', gen })
-          return
+          return null
         }
-        setTree(prev => patchChildren(prev, path, children))
-        loadedRef.current.add(path)
+        // 若目标文件夹尚不在 tree 中（如深链竞态早于祖先加载），不标记为已加载，
+        // 仍返回 children 供 ensurePathLoaded 复用并自顶向下合并。
+        if (path === '' || findNodeByPath(treeRef.current, path)) {
+          loadedRef.current.add(path)
+        }
+        setTree((prev) => {
+          if (path !== '' && !findNodeByPath(prev, path)) {
+            loadedRef.current.delete(path)
+            return prev
+          }
+          loadedRef.current.add(path)
+          return patchChildren(prev, path, children)
+        })
         setChildErrors(prev => {
           if (!(path in prev)) return prev
           const next = { ...prev }
@@ -95,11 +140,13 @@ export function useFileTree(showHidden = false) {
           path: path || '(root)',
           children: children.length,
         })
+        return children
       } catch (e) {
-        if (epochRef.current !== epoch || fetchGenRef.current.get(path) !== gen) return
+        if (epochRef.current !== epoch || fetchGenRef.current.get(path) !== gen) return null
         // 保留已有结构，但记录错误：调用方（文件夹视图）据此显示错误与重试入口
         setChildErrors(prev => ({ ...prev, [path]: String(e) }))
         clientPerfLog('loadChildren:error', { path: path || '(root)', error: String(e) })
+        return null
       } finally {
         if (inflightRef.current.get(path) === promise) {
           inflightRef.current.delete(path)
@@ -107,7 +154,7 @@ export function useFileTree(showHidden = false) {
       }
     })()
     inflightRef.current.set(path, promise)
-    return promise
+    await promise
   }, [fetchLevel])
 
   /** 完整刷新（或按 affectedPath 局部失效） */
@@ -143,20 +190,23 @@ export function useFileTree(showHidden = false) {
     }
     const epoch = ++epochRef.current
     const gen = bumpGen('')
-    let rootPromise!: Promise<void>
+    loadedRef.current = new Set()
+    let rootPromise!: Promise<FileNode[] | null>
     rootPromise = (async () => {
       try {
         setLoading(true)
         const root = await fetchLevel('')
-        if (epochRef.current !== epoch || fetchGenRef.current.get('') !== gen) return
+        if (epochRef.current !== epoch || fetchGenRef.current.get('') !== gen) return null
         // 全量根刷新：不保留旧子树（showHidden 切换等）
         setTree(root)
-        loadedRef.current = new Set([''])
+        loadedRef.current.add('')
         setChildErrors({})
         setError(null)
+        return root
       } catch (e) {
-        if (epochRef.current !== epoch || fetchGenRef.current.get('') !== gen) return
+        if (epochRef.current !== epoch || fetchGenRef.current.get('') !== gen) return null
         setError(String(e))
+        return null
       } finally {
         if (epochRef.current === epoch && fetchGenRef.current.get('') === gen) setLoading(false)
         if (inflightRef.current.get('') === rootPromise) {
@@ -175,8 +225,13 @@ export function useFileTree(showHidden = false) {
   /**
    * 深链：并发拉取所有尚未加载的祖先目录并按自顶向下顺序合并到 tree。
    * includeSelf=true 时再加载 path 自身（文件夹视图需要 children）。
+   * prefetched 可传入已预取的目录节点，避免重复请求。
    */
-  const ensurePathLoaded = useCallback(async (fullPath: string, includeSelf: boolean) => {
+  const ensurePathLoaded = useCallback(async (
+    fullPath: string,
+    includeSelf: boolean,
+    prefetched?: Map<string, FileNode[]>,
+  ) => {
     const parts = fullPath.split('/').filter(Boolean)
     const last = includeSelf ? parts.length : Math.max(0, parts.length - 1)
     const dirs: string[] = ['']
@@ -184,43 +239,61 @@ export function useFileTree(showHidden = false) {
       dirs.push(parts.slice(0, i + 1).join('/'))
     }
 
-    const missing = dirs.filter((d) => !loadedRef.current.has(d))
-    if (missing.length === 0) return
-
     const fetched = new Map<string, FileNode[]>()
     const gens = new Map<string, number>()
     const epoch = epochRef.current
 
-    await Promise.all(
-      missing.map(async (dir) => {
-        const existing = inflightRef.current.get(dir)
-        if (existing) {
-          await existing
-          return
-        }
-        const gen = bumpGen(dir)
-        gens.set(dir, gen)
-        let p!: Promise<void>
-        p = (async () => {
-          try {
-            const children = await fetchLevel(dir)
-            if (epochRef.current === epoch && fetchGenRef.current.get(dir) === gen) {
+    if (prefetched) {
+      for (const dir of dirs) {
+        const nodes = prefetched.get(dir)
+        if (nodes) fetched.set(dir, nodes)
+      }
+    }
+
+    const missing = dirs.filter((d) => !loadedRef.current.has(d) && !fetched.has(d))
+    if (missing.length === 0 && fetched.size === 0) return
+
+    if (missing.length > 0) {
+      await Promise.all(
+        missing.map(async (dir) => {
+          const existing = inflightRef.current.get(dir)
+          if (existing) {
+            const children = await existing
+            if (epochRef.current !== epoch) return
+            if (children) {
               fetched.set(dir, children)
+              return
             }
-          } catch (e) {
-            if (epochRef.current === epoch && fetchGenRef.current.get(dir) === gen) {
-              setChildErrors((prev) => ({ ...prev, [dir]: String(e) }))
-            }
-          } finally {
-            if (inflightRef.current.get(dir) === p) {
-              inflightRef.current.delete(dir)
-            }
+            if (loadedRef.current.has(dir)) return
+            // 在飞请求失败或过期（返回 null），且目标目录仍未加载：回落由本次重新拉取
           }
-        })()
-        inflightRef.current.set(dir, p)
-        await p
-      }),
-    )
+          const gen = bumpGen(dir)
+          gens.set(dir, gen)
+          let p!: Promise<FileNode[] | null>
+          p = (async () => {
+            try {
+              const children = await fetchLevel(dir)
+              if (epochRef.current === epoch && fetchGenRef.current.get(dir) === gen) {
+                fetched.set(dir, children)
+                return children
+              }
+              return null
+            } catch (e) {
+              if (epochRef.current === epoch && fetchGenRef.current.get(dir) === gen) {
+                setChildErrors((prev) => ({ ...prev, [dir]: String(e) }))
+              }
+              return null
+            } finally {
+              if (inflightRef.current.get(dir) === p) {
+                inflightRef.current.delete(dir)
+              }
+            }
+          })()
+          inflightRef.current.set(dir, p)
+          await p
+        }),
+      )
+    }
 
     if (fetched.size === 0 || epochRef.current !== epoch) return
     setTree((prev) => {
@@ -228,9 +301,12 @@ export function useFileTree(showHidden = false) {
       for (const dir of dirs) {
         const children = fetched.get(dir)
         if (!children) continue
-        if (fetchGenRef.current.get(dir) !== gens.get(dir)) continue
+        const expectedGen = gens.get(dir)
+        if (expectedGen !== undefined && fetchGenRef.current.get(dir) !== expectedGen) continue
         next = patchChildren(next, dir, children)
-        loadedRef.current.add(dir)
+        if (dir === '' || findNodeByPath(next, dir) != null) {
+          loadedRef.current.add(dir)
+        }
       }
       return next
     })
@@ -259,5 +335,5 @@ export function useFileTree(showHidden = false) {
     return res.changed
   }, [refresh])
 
-  return { tree, loading, error, childErrors, refresh, loadChildren, ensurePathLoaded, checkAndRefreshDirs }
+  return { tree, loading, error, childErrors, refresh, loadChildren, fetchDirChildren, ensurePathLoaded, checkAndRefreshDirs }
 }

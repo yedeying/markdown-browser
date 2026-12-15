@@ -11,6 +11,7 @@ import { treeCache } from '../tree-cache.js'
 import { directoryContainsReserved, hasReservedSegment, isReservedFilename } from '../reserved-files.js'
 import {
   hasParentTraversalSegment,
+  isInsideRealPath,
   PathForbiddenError,
   PathNotFoundError,
   resolveExistingInside,
@@ -19,6 +20,7 @@ import {
   safeGrepSearch,
 } from '../path-safety.js'
 import { decodeTextBuffer, MAX_TEXT_PREVIEW_BYTES } from '../decodeText.js'
+import { scoreFileMatch } from '../../shared/searchScore.js'
 import {
   transformImage,
   pickOutputFormat,
@@ -130,22 +132,25 @@ export function hasHiddenSegment(relPath: string): boolean {
  * 点文件默认不出现在列举结果里（?showHidden=1 才列出）；
  * 这只影响“列什么”，不影响“能不能读”——直接读某个点路径始终允许。
  */
-function listDir(dir: string, base: string, showHidden: boolean): FileNode[] {
+async function listDir(dir: string, base: string, showHidden: boolean): Promise<FileNode[]> {
   const t0 = nowMs()
-  let entries: string[]
+  let entries
   try {
-    entries = readdirSync(dir).sort()
+    entries = await fsp.readdir(dir, { withFileTypes: true })
   } catch {
     return []
   }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 
-  const folders: FileNode[] = []
-  const files: FileNode[] = []
+  const resolved: Array<{ kind: 'folder' | 'file'; node: FileNode } | null> = new Array(entries.length).fill(null)
+  const statQueue: Array<{ idx: number; name: string; fullPath: string }> = []
   let skippedHidden = 0
   let skippedIgnore = 0
   let skippedStat = 0
 
-  for (const name of entries) {
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx]
+    const name = entry.name
     // 服务端托管文件不属于用户内容，showHidden 也不该把它露出来
     if (isReservedFilename(name)) continue
     if (!showHidden && name.startsWith('.')) {
@@ -153,33 +158,68 @@ function listDir(dir: string, base: string, showHidden: boolean): FileNode[] {
       continue
     }
     const fullPath = join(dir, name)
-    let stat
-    try {
-      stat = statSync(fullPath)
-    } catch {
-      skippedStat++
-      continue
-    }
 
-    if (stat.isDirectory()) {
+    if (entry.isDirectory()) {
       if (IGNORE_DIRS.has(name)) {
         skippedIgnore++
         continue
       }
-      folders.push({
-        name,
-        type: 'folder',
-        path: relative(base, fullPath),
-      })
-    } else if (stat.isFile()) {
-      // 白名单内外都列入树：未知扩展名文件仍需可见，才能按 4.2 的纯文本回落打开。
-      files.push({
-        name,
-        type: 'file',
-        path: relative(base, fullPath),
-        size: formatSize(stat.size),
-      })
+      resolved[idx] = {
+        kind: 'folder',
+        node: {
+          name,
+          type: 'folder',
+          path: relative(base, fullPath),
+        },
+      }
+    } else {
+      statQueue.push({ idx, name, fullPath })
     }
+  }
+
+  const STAT_CONCURRENCY = 64
+  for (let i = 0; i < statQueue.length; i += STAT_CONCURRENCY) {
+    const batch = statQueue.slice(i, i + STAT_CONCURRENCY)
+    await Promise.all(batch.map(async ({ idx, name, fullPath }) => {
+      try {
+        const stat = await fsp.stat(fullPath)
+        if (stat.isDirectory()) {
+          if (IGNORE_DIRS.has(name)) {
+            skippedIgnore++
+            return
+          }
+          resolved[idx] = {
+            kind: 'folder',
+            node: {
+              name,
+              type: 'folder',
+              path: relative(base, fullPath),
+            },
+          }
+        } else if (stat.isFile()) {
+          // 白名单内外都列入树：未知扩展名文件仍需可见，才能按 4.2 的纯文本回落打开。
+          resolved[idx] = {
+            kind: 'file',
+            node: {
+              name,
+              type: 'file',
+              path: relative(base, fullPath),
+              size: formatSize(stat.size),
+            },
+          }
+        }
+      } catch {
+        skippedStat++
+      }
+    }))
+  }
+
+  const folders: FileNode[] = []
+  const files: FileNode[] = []
+  for (const item of resolved) {
+    if (!item) continue
+    if (item.kind === 'folder') folders.push(item.node)
+    else files.push(item.node)
   }
 
   const result = [...folders, ...files]
@@ -198,12 +238,12 @@ function listDir(dir: string, base: string, showHidden: boolean): FileNode[] {
 
 /**
  * 懒加载单层列表（带 mtimeMs 校验的 LRU 缓存）
- * 每次命中前做单次 O(1) statSync(dir).mtimeMs，防止断线漏 watch 时返回脏缓存。
+ * 每次命中前做单次 O(1) stat(dir).mtimeMs，防止断线漏 watch 时返回脏缓存。
  */
-function listDirCached(scope: string, dir: string, base: string, relPath: string, showHidden: boolean): FileNode[] {
+async function listDirCached(scope: string, dir: string, base: string, relPath: string, showHidden: boolean): Promise<FileNode[]> {
   let dirMtimeMs: number | undefined
   try {
-    dirMtimeMs = statSync(dir).mtimeMs
+    dirMtimeMs = (await fsp.stat(dir)).mtimeMs
   } catch { /* ignore */ }
 
   const cached = treeCache.get(scope, relPath, dirMtimeMs)
@@ -211,7 +251,7 @@ function listDirCached(scope: string, dir: string, base: string, relPath: string
     perfLog('listDir:cache-hit', { relPath: relPath || '(root)', nodes: cached.length })
     return cached
   }
-  const nodes = listDir(dir, base, showHidden)
+  const nodes = await listDir(dir, base, showHidden)
   treeCache.set(scope, relPath, nodes, dirMtimeMs)
   return nodes
 }
@@ -221,9 +261,9 @@ function listDirCached(scope: string, dir: string, base: string, relPath: string
  * depth = 0 相当于只返回当前目录一层（子节点不含 children）
  * depth = Infinity 表示全量
  */
-function buildTree(scope: string, dir: string, base: string, relPath = '', depth = Infinity, showHidden = false): FileNode[] {
+async function buildTree(scope: string, dir: string, base: string, relPath = '', depth = Infinity, showHidden = false): Promise<FileNode[]> {
   const t0 = nowMs()
-  const nodes = listDirCached(scope, dir, base, relPath, showHidden)
+  const nodes = await listDirCached(scope, dir, base, relPath, showHidden)
   if (depth <= 0) {
     perfLogTimed('buildTree', nowMs() - t0, { relPath: relPath || '(root)', depth, nodes: nodes.length, leaf: true })
     return nodes
@@ -238,7 +278,7 @@ function buildTree(scope: string, dir: string, base: string, relPath = '', depth
       // 磁盘上是否还有子项（文件或子目录）。递归结果可能把空叶子剪掉，
       // 但不能因此把「只含空子目录」的父目录也丢掉。
       childListCalls++
-      const children = buildTree(scope, childAbs, base, childRel, depth - 1, showHidden)
+      const children = await buildTree(scope, childAbs, base, childRel, depth - 1, showHidden)
       // 空文件夹也要出现在列表里，否则 mkdir 后「创建成功但看不见」
       result.push({ ...node, children })
     } else {
@@ -341,6 +381,7 @@ export function createDirRouter(
     c.header('Access-Control-Allow-Origin', '*')
     c.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
     c.header('Access-Control-Allow-Headers', 'Content-Type')
+    c.header('Access-Control-Expose-Headers', 'X-Vmd-Search-Truncated')
   })
 
   app.options('*', (c) => c.body(null, 204))
@@ -368,9 +409,9 @@ export function createDirRouter(
   // GET /api/files - 文件树
   // 兼容两种模式：
   //   1. 无参数 / depth 省略  → 兼容老客户端，返回最大深度 3 层
-  //   2. ?path=<rel>&depth=1 → 懒加载单层
+  //   2. ?path=<rel>&depth=0 → 懒加载单层
   // 点文件仅在 ?showHidden=1 时列出；显式指定 path 为点目录时照常返回其内容
-  app.get('/api/files', (c) => {
+  app.get('/api/files', async (c) => {
     const t0 = nowMs()
     const relPath = (c.req.query('path') || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
     const depthParam = c.req.query('depth')
@@ -394,7 +435,7 @@ export function createDirRouter(
       const depth = depthParam ? Math.max(0, Math.min(10, parseInt(depthParam) || 0)) : 1
       // 按需 watch：客户端展开/列出的目录（含缓存命中）注册监听 + 祖先链
       watcher.ensureWatched(relPath)
-      const tree = buildTree(scopeFor(showHidden), targetDir, basePath, relPath, depth, showHidden)
+      const tree = await buildTree(scopeFor(showHidden), targetDir, basePath, relPath, depth, showHidden)
       perfLogTimed('GET /api/files', nowMs() - t0, {
         path: relPath || '(root)',
         depth,
@@ -407,7 +448,7 @@ export function createDirRouter(
 
     // 旧行为兼容：默认返回根目录（深度 3，避免超大树一次性返回）
     watcher.ensureWatched('')
-    const tree = buildTree(scopeFor(showHidden), basePath, basePath, '', 3, showHidden)
+    const tree = await buildTree(scopeFor(showHidden), basePath, basePath, '', 3, showHidden)
     perfLogTimed('GET /api/files', nowMs() - t0, {
       path: '(root)',
       depth: 3,
@@ -546,48 +587,180 @@ export function createDirRouter(
     }
   })
 
-  // GET /api/search - 搜索（name / content）
+  /**
+   * 异步广度优先（层序）文件名搜索（只读目录项，不对普通目录/文件额外 stat）。
+   * 默认限制 maxDepth=4 层以保障大目录性能；若存在更深子目录则返回 truncatedByDepth=true。
+   * 收集候选后按匹配度降序、浅层优先排序并截取 maxFiles。
+   */
+  async function searchFileNames(
+    searchRoot: string,
+    baseDir: string,
+    query: string,
+    opts: { showHidden: boolean; maxFiles: number; timeoutMs: number; maxDepth: number },
+  ): Promise<{ results: SearchResult[]; truncatedByDepth: boolean }> {
+    const candidates: Array<{ result: SearchResult; score: number; depth: number }> = []
+    const candidateLimit = Math.max(opts.maxFiles * 5, 1000)
+    let truncatedByDepth = false
+    const deadline = nowMs() + opts.timeoutMs
+    const realBase = realpathSync(basePath)
+    const visited = new Set<string>()
+    const queue: Array<{ abs: string; rel: string; depth: number }> = [{ abs: searchRoot, rel: baseDir, depth: 0 }]
+
+    try {
+      visited.add(realpathSync(searchRoot))
+    } catch {
+      return { results: [], truncatedByDepth }
+    }
+
+    const pushCandidate = (childRel: string, name: string, depth: number) => {
+      const relFromRoot = baseDir && childRel.startsWith(baseDir + '/')
+        ? childRel.slice(baseDir.length + 1)
+        : childRel
+      const score = scoreFileMatch(relFromRoot, name, query)
+      if (score > 0) {
+        candidates.push({
+          result: { filePath: childRel, fileName: name, matches: [] },
+          score,
+          depth,
+        })
+      }
+    }
+
+    while (queue.length > 0 && candidates.length < candidateLimit && nowMs() < deadline) {
+      const batch = queue.splice(0, 16)
+      const groups = await Promise.all(
+        batch.map(async (item) => {
+          try {
+            const entries = await fsp.readdir(item.abs, { withFileTypes: true })
+            entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+            return { item, entries }
+          } catch {
+            return null
+          }
+        }),
+      )
+
+      for (const group of groups) {
+        if (!group) continue
+        const { item, entries } = group
+        for (const entry of entries) {
+          if (candidates.length >= candidateLimit || nowMs() >= deadline) break
+          const name = entry.name
+          if (isReservedFilename(name)) continue
+          if (!opts.showHidden && name.startsWith('.')) continue
+
+          const childRel = item.rel ? `${item.rel}/${name}` : name
+          const childAbs = join(item.abs, name)
+
+          if (entry.isDirectory()) {
+            if (IGNORE_DIRS.has(name)) continue
+            if (item.depth + 1 >= opts.maxDepth) {
+              truncatedByDepth = true
+              continue
+            }
+            try {
+              const real = realpathSync(childAbs)
+              if (visited.has(real)) continue
+              visited.add(real)
+              queue.push({ abs: childAbs, rel: childRel, depth: item.depth + 1 })
+            } catch { /* ignore */ }
+          } else if (entry.isFile()) {
+            pushCandidate(childRel, name, item.depth + 1)
+          } else if (entry.isSymbolicLink()) {
+            try {
+              const real = realpathSync(childAbs)
+              if (!isInsideRealPath(real, realBase, false)) continue
+              const st = await fsp.stat(real)
+              if (st.isDirectory()) {
+                if (IGNORE_DIRS.has(name) || visited.has(real)) continue
+                if (item.depth + 1 >= opts.maxDepth) {
+                  truncatedByDepth = true
+                  continue
+                }
+                visited.add(real)
+                queue.push({ abs: childAbs, rel: childRel, depth: item.depth + 1 })
+              } else if (st.isFile()) {
+                pushCandidate(childRel, name, item.depth + 1)
+              }
+            } catch { /* ignore */ }
+          }
+        }
+      }
+    }
+
+    candidates.sort(
+      (a, b) =>
+        b.score - a.score ||
+        a.depth - b.depth ||
+        a.result.filePath.localeCompare(b.result.filePath),
+    )
+
+    return {
+      results: candidates.slice(0, opts.maxFiles).map((c) => c.result),
+      truncatedByDepth,
+    }
+  }
+
+  // GET /api/search - 搜索（name / content，支持 baseDir 限定子目录范围）
   app.get('/api/search', async (c) => {
     const q = c.req.query('q') || ''
     const type = c.req.query('type') || 'name'
     const showHidden = wantsHidden(c.req.query('showHidden'))
+    const baseDir = (c.req.query('baseDir') || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
 
     if (!q.trim()) return c.json([])
 
-    const results: SearchResult[] = []
+    if (baseDir && hasReservedSegment(baseDir)) {
+      return c.json({ error: 'Not found' }, 404)
+    }
+
+    let searchRoot: string
+    try {
+      searchRoot = resolveExistingInside(basePath, baseDir, { allowSelf: true })
+      if (!statSync(searchRoot).isDirectory()) {
+        return c.json({ error: 'Not found' }, 404)
+      }
+    } catch (e) {
+      if (e instanceof PathForbiddenError) return c.json({ error: 'Forbidden' }, 403)
+      return c.json({ error: 'Not found' }, 404)
+    }
 
     if (type === 'name') {
-      // 文件名搜索：全量遍历（经缓存；大目录首次有代价，后续查询快）
-      const full = buildTree(scopeFor(showHidden), basePath, basePath, '', Infinity, showHidden)
-      const lowerQ = q.toLowerCase()
-      function walk(nodes: FileNode[]) {
-        for (const node of nodes) {
-          if (results.length >= GREP_MAX_FILES) return
-          if (node.type === 'file' && node.name.toLowerCase().includes(lowerQ)) {
-            results.push({ filePath: node.path, fileName: node.name, matches: [] })
-          } else if (node.type === 'folder' && node.children) {
-            walk(node.children)
-          }
-        }
+      const deep = c.req.query('deep') === '1'
+      const maxDepthParam = c.req.query('maxDepth')
+      const maxDepth = deep
+        ? Infinity
+        : (maxDepthParam ? Math.max(1, Math.min(20, parseInt(maxDepthParam, 10) || 4)) : 4)
+      const { results: matched, truncatedByDepth } = await searchFileNames(searchRoot, baseDir, q, {
+        showHidden,
+        maxFiles: GREP_MAX_FILES,
+        timeoutMs: GREP_TIMEOUT_MS,
+        maxDepth,
+      })
+      if (truncatedByDepth) {
+        c.header('X-Vmd-Search-Truncated', 'depth')
       }
-      walk(full)
-      return c.json(results)
+      return c.json(matched)
     }
 
     // 全文搜索：安全 grep（-F -e -- 防选项注入）+ 超时 + 结果上限
     try {
-      const matched = await safeGrepSearch(basePath, q, {
+      const matched = await safeGrepSearch(searchRoot, q, {
         showHidden,
         timeoutMs: GREP_TIMEOUT_MS,
         maxBytes: GREP_MAX_BYTES,
         maxFiles: GREP_MAX_FILES,
       })
-      results.push(...matched)
+      if (!baseDir) return c.json(matched)
+      return c.json(
+        matched.map((m) => ({
+          ...m,
+          filePath: `${baseDir}/${m.filePath}`,
+        })),
+      )
     } catch {
       return c.json({ error: 'Search failed' }, 500)
     }
-
-    return c.json(results)
   })
 
   // GET /site/* —— 将含 index.html 的子目录作为静态站点托管，供文件夹「网页」视图 iframe 嵌入

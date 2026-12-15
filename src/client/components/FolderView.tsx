@@ -304,6 +304,13 @@ const FolderView: FunctionalComponent<Props> = ({
     onSelect(target)
   }, [onSelect])
 
+  /** 双击文件：退出灯箱并直接打开主 URL 与完整视图 */
+  const openFileFull = useCallback((target: FileNode) => {
+    if (target.type !== 'file') return
+    setLightbox(null)
+    onSelect(target)
+  }, [onSelect])
+
   // 网格键盘焦点（移动不打开，Enter 打开）
   const [gridFocusPath, setGridFocusPath] = useState<string | null>(null)
   const gridFocusPathRef = useRef<string | null>(null)
@@ -1328,7 +1335,9 @@ const FolderView: FunctionalComponent<Props> = ({
         <FolderListView
           nodes={children}
           currentPath={currentFilePath}
+          ctxTargetPath={ctxMenu?.node?.path ?? null}
           onSelect={openNode}
+          onOpenFile={openFileFull}
           selectionProps={selectionProps}
           onBgContextMenu={openBgCtxMenu}
           sortField={sortPref.field}
@@ -1342,7 +1351,9 @@ const FolderView: FunctionalComponent<Props> = ({
           cardSize={cardSize}
           currentPath={null}
           focusPath={selectionMode ? null : gridFocusPath}
+          ctxTargetPath={ctxMenu?.node?.path ?? null}
           onSelect={openNodeFromGrid}
+          onOpenFile={openFileFull}
           selectionProps={selectionProps}
           onBgContextMenu={openBgCtxMenu}
           onMarqueeSelect={handleMarqueeSelect}
@@ -1390,7 +1401,9 @@ const FolderView: FunctionalComponent<Props> = ({
             nodes={masonryNodes}
             currentPath={null}
             focusPath={selectionMode ? null : gridFocusPath}
+            ctxTargetPath={ctxMenu?.node?.path ?? null}
             onSelect={openNodeFromGrid}
+            onOpenFile={openFileFull}
             selectionProps={selectionProps}
             onBgContextMenu={openBgCtxMenu}
             onMarqueeSelect={handleMarqueeSelect}
@@ -1403,8 +1416,9 @@ const FolderView: FunctionalComponent<Props> = ({
         <FolderColumnView
           rootNode={node}
           tree={tree}
+          ctxTargetPath={ctxMenu?.node?.path ?? null}
           onFileSelect={openNode}
-          onOpenFull={onSelect}
+          onOpenFull={openFileFull}
           activeFolderRef={columnActiveFolderRef}
           onActiveFolderChange={handleColumnActiveFolder}
           truncateRequest={columnTruncateRequest}

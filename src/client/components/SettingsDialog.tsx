@@ -20,8 +20,13 @@ import {
   type SortOrder,
   clampMasonryColCount,
   clampMasonryLoadConcurrency,
+  clampSearchMaxDepth,
+  MASONRY_COL_COUNT_MAX,
+  MASONRY_COL_COUNT_MIN,
   MASONRY_LOAD_CONCURRENCY_MAX,
   MASONRY_LOAD_CONCURRENCY_MIN,
+  SEARCH_MAX_DEPTH_MAX,
+  SEARCH_MAX_DEPTH_MIN,
 } from '../utils/prefs.js'
 import type { AdminSettings, StartupMode } from '../../types.js'
 import Icon from './ui/Icon.js'
@@ -53,6 +58,49 @@ const DARK_PALETTE_OPTIONS: Array<{
   { value: 'charcoal', label: '柔灰夜', bg: '#1c1d21', ink: '#eceef2', border: '#3a3e47' },
   { value: 'dusk', label: '暖夜褐', bg: '#1c1917', ink: '#ede6dc', border: '#463e37' },
 ]
+
+/** 统一步进数字输入控件（替代浏览器原生数字框） */
+const SettingsNumberStepper: FunctionalComponent<{
+  label: string
+  value: number
+  min: number
+  max: number
+  clamp: (n: number) => number
+  onChange: (n: number) => void
+  testId?: string
+}> = ({ label, value, min, max, clamp, onChange, testId }) => (
+  <div class="settings-stepper" role="group" aria-label={label}>
+    <button
+      type="button"
+      class="settings-stepper-btn"
+      aria-label={`减少${label}`}
+      disabled={value <= min}
+      onClick={() => onChange(clamp(value - 1))}
+    >−</button>
+    <input
+      type="number"
+      class="settings-stepper-input"
+      data-testid={testId}
+      aria-label={label}
+      min={min}
+      max={max}
+      step={1}
+      value={value}
+      onChange={(event) => {
+        const n = Number(event.currentTarget.value)
+        if (!Number.isFinite(n)) return
+        onChange(clamp(n))
+      }}
+    />
+    <button
+      type="button"
+      class="settings-stepper-btn"
+      aria-label={`增加${label}`}
+      disabled={value >= max}
+      onClick={() => onChange(clamp(value + 1))}
+    >+</button>
+  </div>
+)
 
 /** 单个插件声明式设置项渲染器 */
 const PluginSettingControl: FunctionalComponent<{ pluginId: string; setting: PluginSettingDef }> = ({ pluginId, setting }) => {
@@ -128,6 +176,7 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
   const [masonryLoadConcurrency, setMasonryLoadConcurrency] = usePref('masonryLoadConcurrency')
   const [sort, setSort] = usePref('sort')
   const [showHidden, setShowHidden] = usePref('showHidden')
+  const [searchMaxDepth, setSearchMaxDepth] = usePref('searchMaxDepth')
   const [editorFontSize, setEditorFontSize] = usePref('editorFontSize')
   usePluginsVersion()
   const pluginsWithSettings = pluginRegistry.getPluginsWithSettings()
@@ -222,13 +271,13 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
             <legend>外观</legend>
             <div class="settings-row">
               <span class="settings-label">主题</span>
-              <div class="settings-options">
+              <div class="settings-options" role="radiogroup" aria-label="主题">
                 {([
                   ['dark', '深色'],
                   ['light', '浅色'],
                   ['system', '跟随系统'],
                 ] as const).map(([value, label]) => (
-                  <label class="settings-choice" key={value}>
+                  <label class={`settings-choice${selectedTheme === value ? ' active' : ''}`} key={value}>
                     <input
                       type="radio"
                       name="settings-theme"
@@ -236,7 +285,7 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
                       checked={selectedTheme === value}
                       onChange={() => setTheme(value)}
                     />
-                    {label}
+                    <span>{label}</span>
                   </label>
                 ))}
               </div>
@@ -325,8 +374,7 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
                   <span class="settings-swatch-color settings-swatch-custom" style={{ background: accentCustom }} />
                   <span>自定义</span>
                 </label>
-                <label class="settings-color-input">
-                  <span>自定义颜色</span>
+                <label class="settings-color-input" title="选择自定义主题色">
                   <input
                     type="color"
                     value={accentCustom}
@@ -335,6 +383,7 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
                       setAccent('custom')
                     }}
                   />
+                  <span class="settings-color-hex">{accentCustom.toUpperCase()}</span>
                 </label>
               </div>
             </div>
@@ -432,23 +481,14 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
             {masonryColMode === 'fixed' && (
               <div class="settings-row">
                 <span class="settings-label">瀑布流列数</span>
-                <div class="masonry-col-stepper" role="group" aria-label="固定列数">
-                  <button
-                    type="button"
-                    class="btn masonry-col-stepper-btn"
-                    title="减少列数"
-                    disabled={masonryColCount <= 1}
-                    onClick={() => setMasonryColCount(clampMasonryColCount(masonryColCount - 1))}
-                  >−</button>
-                  <span class="masonry-col-stepper-value" aria-live="polite">{masonryColCount}</span>
-                  <button
-                    type="button"
-                    class="btn masonry-col-stepper-btn"
-                    title="增加列数"
-                    disabled={masonryColCount >= 8}
-                    onClick={() => setMasonryColCount(clampMasonryColCount(masonryColCount + 1))}
-                  >+</button>
-                </div>
+                <SettingsNumberStepper
+                  label="瀑布流列数"
+                  value={masonryColCount}
+                  min={MASONRY_COL_COUNT_MIN}
+                  max={MASONRY_COL_COUNT_MAX}
+                  clamp={clampMasonryColCount}
+                  onChange={setMasonryColCount}
+                />
               </div>
             )}
             <label class="settings-row settings-toggle">
@@ -471,21 +511,29 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
                 <option value="original">原图</option>
               </select>
             </label>
-            <label class="settings-row">
+            <div class="settings-row">
               <span class="settings-label">瀑布流加载并发</span>
-              <input
-                type="number"
+              <SettingsNumberStepper
+                label="瀑布流加载并发"
+                value={masonryLoadConcurrency}
                 min={MASONRY_LOAD_CONCURRENCY_MIN}
                 max={MASONRY_LOAD_CONCURRENCY_MAX}
-                step={1}
-                value={masonryLoadConcurrency}
-                onChange={(event) => {
-                  const n = Number(event.currentTarget.value)
-                  if (!Number.isFinite(n)) return
-                  setMasonryLoadConcurrency(clampMasonryLoadConcurrency(n))
-                }}
+                clamp={clampMasonryLoadConcurrency}
+                onChange={setMasonryLoadConcurrency}
               />
-            </label>
+            </div>
+            <div class="settings-row">
+              <span class="settings-label">文件搜索默认层数</span>
+              <SettingsNumberStepper
+                label="文件搜索默认层数"
+                testId="settings-search-max-depth"
+                value={searchMaxDepth}
+                min={SEARCH_MAX_DEPTH_MIN}
+                max={SEARCH_MAX_DEPTH_MAX}
+                clamp={clampSearchMaxDepth}
+                onChange={setSearchMaxDepth}
+              />
+            </div>
             <div class="settings-row">
               <span class="settings-label">默认排序</span>
               <div class="settings-inline-selects">
@@ -687,9 +735,9 @@ const MountModeSection: FunctionalComponent<{ currentMountAlias?: string }> = ({
 
       <div class="settings-row">
         <span class="settings-label">启动模式</span>
-        <div class="settings-options">
+        <div class="settings-options" role="radiogroup" aria-label="启动模式">
           {(['dir', 'multi'] as const).map((value) => (
-            <label class="settings-choice" key={value}>
+            <label class={`settings-choice${targetMode === value ? ' active' : ''}`} key={value}>
               <input
                 type="radio"
                 name="settings-startup-mode"
@@ -697,7 +745,7 @@ const MountModeSection: FunctionalComponent<{ currentMountAlias?: string }> = ({
                 checked={targetMode === value}
                 onChange={() => { setTargetMode(value); clearFeedback() }}
               />
-              {MODE_LABEL[value]}
+              <span>{MODE_LABEL[value]}</span>
             </label>
           ))}
         </div>

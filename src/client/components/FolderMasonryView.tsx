@@ -55,7 +55,9 @@ interface Props {
   nodes: FileNode[]
   currentPath: string | null
   focusPath?: string | null
+  ctxTargetPath?: string | null
   onSelect: (node: FileNode) => void
+  onOpenFile?: (node: FileNode) => void
   selectionProps: SelectionProps
   onBgContextMenu?: (e: MouseEvent) => void
   onMarqueeSelect?: (paths: string[], additive: boolean) => void
@@ -70,6 +72,7 @@ interface TileProps {
   node: FileNode
   selected: boolean
   kbFocus: boolean
+  ctxTarget: boolean
   aspectRatio: number | null
   videoCover: string | null
   videoError: boolean
@@ -80,6 +83,7 @@ interface TileProps {
   onAspectRatio: (path: string, ratio: number) => void
   onLoadError: (path: string) => void
   onSelect: (node: FileNode) => void
+  onOpenFile?: (node: FileNode) => void
   onPreviewStart: (path: string) => boolean
   onPreviewEnd: (path: string) => void
   /** 当前唯一在播预览 path；被抢占时其它 tile 据此停掉 */
@@ -192,6 +196,7 @@ const MasonryTile: FunctionalComponent<TileProps> = ({
   node,
   selected,
   kbFocus,
+  ctxTarget,
   aspectRatio,
   videoCover,
   videoError,
@@ -201,6 +206,7 @@ const MasonryTile: FunctionalComponent<TileProps> = ({
   onAspectRatio,
   onLoadError,
   onSelect,
+  onOpenFile,
   onPreviewStart,
   onPreviewEnd,
   activePreviewPath,
@@ -343,11 +349,16 @@ const MasonryTile: FunctionalComponent<TileProps> = ({
 
   return (
     <div
-      class={`masonry-tile${selected ? ' active' : ''}${isChecked ? ' selected' : ''}${kbFocus ? ' kb-focus' : ''}${isFolder ? ' is-folder' : ''}${isVideo ? ' is-video' : ''}${imgError ? ' is-error' : ''}`}
+      class={`masonry-tile${selected ? ' active' : ''}${isChecked ? ' selected' : ''}${kbFocus ? ' kb-focus' : ''}${ctxTarget ? ' ctx-target' : ''}${isFolder ? ' is-folder' : ''}${isVideo ? ' is-video' : ''}${imgError ? ' is-error' : ''}`}
       data-path={node.path}
       role="button"
       tabIndex={-1}
       onClick={handleClick}
+      onDblClick={(e) => {
+        if (node.type !== 'file') return
+        e.stopPropagation()
+        onOpenFile?.(node)
+      }}
       onContextMenu={(e) => {
         if (isVideo && !selectionMode && touchPreviewGestureRef.current) {
           e.preventDefault()
@@ -513,7 +524,9 @@ const FolderMasonryView: FunctionalComponent<Props> = ({
   nodes,
   currentPath,
   focusPath = null,
+  ctxTargetPath = null,
   onSelect,
+  onOpenFile,
   selectionProps,
   onBgContextMenu,
   onMarqueeSelect,
@@ -850,6 +863,7 @@ const FolderMasonryView: FunctionalComponent<Props> = ({
                 node={node}
                 selected={currentPath === node.path}
                 kbFocus={focusPath === node.path}
+                ctxTarget={ctxTargetPath === node.path}
                 aspectRatio={ratios[node.path] ?? null}
                 videoCover={videoCovers[node.path] ?? null}
                 videoError={!!videoFailed[node.path]}
@@ -864,6 +878,7 @@ const FolderMasonryView: FunctionalComponent<Props> = ({
                 onAspectRatio={handleAspectRatio}
                 onLoadError={handleLoadError}
                 onSelect={onSelect}
+                onOpenFile={onOpenFile}
                 onPreviewStart={handlePreviewStart}
                 onPreviewEnd={handlePreviewEnd}
                 activePreviewPath={activePreviewPath}

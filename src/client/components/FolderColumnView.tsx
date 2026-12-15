@@ -112,6 +112,7 @@ interface Props {
   loadChildren?: (path: string) => void
   theme: 'dark' | 'light'
   onContextMenu: (node: FileNode, e: MouseEvent) => void
+  ctxTargetPath?: string | null
   onLongPress: (node: FileNode) => void
   /** 列区域空白处右键 */
   onBgContextMenu?: (e: MouseEvent) => void
@@ -127,9 +128,11 @@ interface ColumnFolderPaneProps {
   childrenReady: boolean
   children: FileNode[]
   selectedPath: string | null
+  ctxTargetPath?: string | null
   /** 当前键盘/焦点列：该列选中为强高亮；祖先列为弱高亮 */
   isActiveCol: boolean
   onRowClick: (node: FileNode, colIndex: number) => void
+  onRowDoubleClick?: (node: FileNode) => void
   onContextMenu: (node: FileNode, e: MouseEvent) => void
   makeLongPress: (node: FileNode) => object
 }
@@ -175,8 +178,10 @@ const ColumnFolderPane: FunctionalComponent<ColumnFolderPaneProps> = ({
   childrenReady,
   children,
   selectedPath,
+  ctxTargetPath = null,
   isActiveCol,
   onRowClick,
+  onRowDoubleClick,
   onContextMenu,
   makeLongPress,
 }) => {
@@ -210,9 +215,15 @@ const ColumnFolderPane: FunctionalComponent<ColumnFolderPaneProps> = ({
                 isSelected ? (isActiveCol ? 'active' : 'active is-ancestor') : '',
                 showFolderChevron ? 'has-children' : '',
                 node.type === 'file' && isSelected && isActiveCol ? 'kb-focus' : '',
+                ctxTargetPath === node.path ? 'ctx-target' : '',
               ].filter(Boolean).join(' ')}
               data-path={node.path}
               onClick={() => onRowClick(node, colIndex)}
+              onDblClick={(e) => {
+                if (node.type !== 'file') return
+                e.stopPropagation()
+                onRowDoubleClick?.(node)
+              }}
               onContextMenu={(e) => onContextMenu(node, e as MouseEvent)}
               {...lpHandlers}
               title={node.name}
@@ -240,6 +251,7 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   loadChildren,
   theme,
   onContextMenu,
+  ctxTargetPath = null,
   onLongPress,
   onBgContextMenu,
   showHidden = false,
@@ -835,8 +847,10 @@ const FolderColumnView: FunctionalComponent<Props> = ({
               childrenReady={childrenReady}
               children={children}
               selectedPath={selectedInCol[colIndex] ?? null}
+              ctxTargetPath={ctxTargetPath}
               isActiveCol={colIndex === activeColIndex}
               onRowClick={handleRowClick}
+              onRowDoubleClick={(node) => (onOpenFull ?? onFileSelect)(node)}
               onContextMenu={onContextMenu}
               makeLongPress={makeLongPress}
             />

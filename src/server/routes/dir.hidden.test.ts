@@ -142,3 +142,32 @@ test('GET /api/stat resolves hidden paths without the flag', async () => {
   expect(res.status).toBe(200)
   expect(await res.json()).toMatchObject({ type: 'file', path: '.private/plain-name.md' })
 })
+
+test('GET /api/search scopes name and content searches to baseDir when provided', async () => {
+  const nameAll = await (await app.request('/api/search?q=.md&type=name')).json() as Array<{ filePath: string }>
+  expect(nameAll.map(r => r.filePath)).toContain('README.md')
+  expect(nameAll.map(r => r.filePath)).toContain('notes/daily.md')
+
+  const nameScoped = await (await app.request('/api/search?q=.md&type=name&baseDir=notes')).json() as Array<{ filePath: string }>
+  expect(nameScoped.map(r => r.filePath)).toEqual(['notes/daily.md'])
+
+  const contentScoped = await (await app.request('/api/search?q=plain-name%20marker&type=content&baseDir=notes')).json() as Array<{ filePath: string }>
+  expect(contentScoped.map(r => r.filePath)).toEqual(['notes/daily.md'])
+})
+
+test('GET /api/search?type=name limits BFS to 4 layers by default and sets X-Vmd-Search-Truncated until deep=1', async () => {
+  const deepDir = join(base, 'd1', 'd2', 'd3', 'd4', 'd5')
+  mkdirSync(deepDir, { recursive: true })
+  writeFileSync(join(deepDir, 'deep-file.md'), '# deep\n')
+
+  const shallowRes = await app.request('/api/search?q=deep-file&type=name')
+  expect(shallowRes.status).toBe(200)
+  expect(shallowRes.headers.get('X-Vmd-Search-Truncated')).toBe('depth')
+  expect(await shallowRes.json()).toEqual([])
+
+  const deepRes = await app.request('/api/search?q=deep-file&type=name&deep=1')
+  expect(deepRes.status).toBe(200)
+  expect(deepRes.headers.get('X-Vmd-Search-Truncated')).toBeNull()
+  const rows = await deepRes.json() as Array<{ filePath: string }>
+  expect(rows.map(r => r.filePath)).toEqual(['d1/d2/d3/d4/d5/deep-file.md'])
+})
