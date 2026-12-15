@@ -1011,7 +1011,7 @@ const FolderColumnView: FunctionalComponent<Props> = ({
           <div class="col-preview-panel-header">
             <span class="col-preview-panel-title">
               {isPreviewEditable && colEditing && colUnsaved && (
-                <span style={{ color: 'var(--warning)' }}>● </span>
+                <span style={{ color: 'var(--accent)' }}>● </span>
               )}
               {preview.node.name}
             </span>

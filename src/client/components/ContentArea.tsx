@@ -1264,7 +1264,7 @@ const ContentArea: FunctionalComponent<Props> = ({
           )}
           {displayName ? (
             <>
-              {!isFolderView && unsaved && <span style={{ color: 'var(--warning)' }}>● </span>}
+              {!isFolderView && unsaved && <span style={{ color: 'var(--accent)' }}>● </span>}
               <span class="current-file-heading">
                 {isFolderView && (
                   <Icon name="folder" size={14} class="current-file-icon" aria-hidden="true" />

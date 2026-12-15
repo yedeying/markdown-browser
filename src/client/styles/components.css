@@ -15,7 +15,7 @@
 }
 
 /* 排除实心底按钮：否则会盖成 --th-bg（亮色下浅灰底 + 白字） */
-.btn:hover:not(.btn-primary):not(.btn-danger):not(.success):not(.modal-btn-danger) {
+.btn:hover:not(.btn-primary):not(.btn-danger):not(.success):not(.modal-btn-danger):not(.unsaved) {
   background: var(--th-bg);
 }
 
@@ -43,8 +43,14 @@
 }
 
 .btn.unsaved {
-  border-color: var(--warning);
-  color: var(--warning);
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.btn.unsaved:hover:not(:disabled) {
+  background: var(--accent-active);
+  border-color: var(--accent-active);
+  color: var(--on-accent);
 }
 
 .header-icon-btn {
@@ -1794,9 +1800,14 @@ video.media-lightbox-media {
   color: var(--accent);
 }
 .col-preview-edit-btn.active {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  background: var(--accent);
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--on-accent);
+}
+.col-preview-edit-btn.active:hover {
+  background: var(--accent-active);
+  border-color: var(--accent-active);
+  color: var(--on-accent);
 }
 .col-preview-save-btn {
   padding: 2px 8px;
