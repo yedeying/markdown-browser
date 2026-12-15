@@ -1428,6 +1428,7 @@ const FolderView: FunctionalComponent<Props> = ({
           onLongPress={handleLongPress}
           onBgContextMenu={openBgCtxMenu}
           showHidden={showHidden}
+          shareMode={shareMode}
           sortField={sortPref.field}
           sortOrder={sortPref.order}
         />

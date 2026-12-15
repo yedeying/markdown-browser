@@ -1,7 +1,9 @@
-import { useState, useEffect, useRef, useMemo } from 'preact/hooks'
+import { useState, useEffect, useRef, useMemo, useCallback } from 'preact/hooks'
 import type { FunctionalComponent } from 'preact'
 import type { FileNode } from '../../types.js'
-import { getFileType, getEditorLang } from '../utils/fileType.js'
+import { getFileType, getEditorLang, isBinaryContent } from '../utils/fileType.js'
+import { getMdDraft, setMdDraft, clearMdDraft } from '../utils/mdDraft.js'
+import { showToast } from './ui/Toast.js'
 import { useLongPress } from '../hooks/useLongPress.js'
 import Editor from './Editor.js'
 import { apiFetch, displayAssetUrl } from '../utils/fsApi.js'
@@ -118,6 +120,10 @@ interface Props {
   onBgContextMenu?: (e: MouseEvent) => void
   /** 是否显示隐藏文件（点文件），默认隐藏 */
   showHidden?: boolean
+  /** 分享模式（访客只读，禁用列内编辑） */
+  shareMode?: boolean
+  /** 可选自定义保存处理（用于测试或上层注入） */
+  onSaveFile?: (path: string, content: string) => Promise<boolean>
   sortField?: SortField
   sortOrder?: SortOrder
 }
@@ -255,6 +261,8 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   onLongPress,
   onBgContextMenu,
   showHidden = false,
+  shareMode = false,
+  onSaveFile,
   sortField = 'name',
   sortOrder = 'asc',
 }) => {
@@ -263,6 +271,19 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   const [preview, setPreview] = useState<PreviewState | null>(null)
   /** 文件预览焦点：→ 进入后上下只翻预览行，← 退回列光标 */
   const [previewFocus, setPreviewFocus] = useState(false)
+  /** 列预览内联编辑态 */
+  const [colEditing, setColEditing] = useState(false)
+  const [colEditContent, setColEditContent] = useState('')
+  const [colUnsaved, setColUnsaved] = useState(false)
+  const [colSaving, setColSaving] = useState(false)
+  const colEditingRef = useRef(false)
+  colEditingRef.current = colEditing
+  const colUnsavedRef = useRef(false)
+  colUnsavedRef.current = colUnsaved
+  const colSavingRef = useRef(false)
+  colSavingRef.current = colSaving
+  const colEditContentRef = useRef('')
+  colEditContentRef.current = colEditContent
   const showPreviewSkeleton = useDelayedFlag(!!preview?.loading, 500)
   const wrapRef = useRef<HTMLDivElement>(null)
   const rootNodeRef = useRef(rootNode)
@@ -591,9 +612,119 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   const previewFocusRef = useRef(previewFocus)
   previewFocusRef.current = previewFocus
 
+  // 切换预览文件或列根目录时重置列内编辑态
+  const previewNodePath = preview?.node.path ?? null
+  useEffect(() => {
+    setColEditing(false)
+    setColEditContent('')
+    setColUnsaved(false)
+  }, [previewNodePath, rootNode.path])
+
+  const isPreviewEditable = useMemo(() => {
+    if (shareMode || !preview || preview.loading || preview.error || preview.content === null) {
+      return false
+    }
+    if (isBinaryContent(preview.content)) return false
+    const ft = getFileType(preview.node.name)
+    return ft === 'markdown' || ft === 'code' || ft === 'text'
+  }, [shareMode, preview])
+
+  const handleToggleColEdit = useCallback(() => {
+    const p = previewRef.current
+    if (!p || p.content === null) return
+    if (colEditingRef.current) {
+      setColEditing(false)
+      setColUnsaved(false)
+      return
+    }
+    const ft = getFileType(p.node.name)
+    if (ft === 'markdown') {
+      const draft = getMdDraft(p.node.path)
+      if (draft !== null && draft !== p.content) {
+        setColEditContent(draft)
+        setColUnsaved(true)
+      } else {
+        if (draft === p.content) clearMdDraft(p.node.path)
+        setColEditContent(p.content)
+        setColUnsaved(false)
+      }
+    } else {
+      setColEditContent(p.content)
+      setColUnsaved(false)
+    }
+    setColEditing(true)
+  }, [])
+
+  const handleColEditorChange = useCallback((value: string) => {
+    setColEditContent(value)
+    const p = previewRef.current
+    const base = p?.content ?? ''
+    const isDirty = value !== base
+    setColUnsaved(isDirty)
+    if (p && !shareMode && getFileType(p.node.name) === 'markdown') {
+      if (isDirty) setMdDraft(p.node.path, value)
+      else clearMdDraft(p.node.path)
+    }
+  }, [shareMode])
+
+  const handleColSave = useCallback(async () => {
+    const p = previewRef.current
+    if (!p || colSavingRef.current) return
+    const targetPath = p.node.path
+    const snapshot = colEditContentRef.current
+    setColSaving(true)
+    let ok = false
+    try {
+      if (onSaveFile) {
+        ok = await onSaveFile(targetPath, snapshot)
+      } else {
+        const res = await apiFetch(`/api/save/${encodeURI(targetPath)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: snapshot,
+        })
+        ok = res.ok
+      }
+    } catch {
+      ok = false
+    }
+    setColSaving(false)
+    if (ok) {
+      if (getFileType(p.node.name) === 'markdown' && !shareMode && getMdDraft(targetPath) === snapshot) {
+        clearMdDraft(targetPath)
+      }
+      setPreview((prev) => (prev && prev.node.path === targetPath ? { ...prev, content: snapshot } : prev))
+      if (previewRef.current?.node.path === targetPath && colEditContentRef.current === snapshot) {
+        setColUnsaved(false)
+      }
+      showToast('保存成功', 'success')
+    } else {
+      showToast('保存失败', 'error')
+    }
+  }, [onSaveFile, shareMode])
+
+  const handleColSaveRef = useRef(handleColSave)
+  handleColSaveRef.current = handleColSave
+
+  // 列内编辑态支持 Cmd/Ctrl+S 手动保存
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        if (colEditingRef.current && colUnsavedRef.current) {
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          void handleColSaveRef.current()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [])
+
   // 列视图键盘导航
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (colEditingRef.current) return
       if (getNavFocus() !== 'folder') return
       // 列预览内只读 CodeMirror 不阻断翻行 / 换文件
       const inColPreview = !!(e.target as Element | null)?.closest?.('.col-preview-panel')
@@ -746,6 +877,22 @@ const FolderColumnView: FunctionalComponent<Props> = ({
       )
     }
 
+    // 列内编辑态：无论是 Markdown 还是其它文本/代码文件，统一只展示文本编辑器
+    if (colEditing && isPreviewEditable) {
+      return (
+        <div class="col-preview-code" data-testid="col-preview-editor">
+          <Editor
+            key={`${p.node.path}:edit`}
+            value={colEditContent}
+            onChange={handleColEditorChange}
+            theme={theme}
+            readOnly={false}
+            language={getEditorLang(p.node.name, colEditContent)}
+          />
+        </div>
+      )
+    }
+
     // 若外部/高优先级插件接管了列预览，则优先交给插件并用 ErrorBoundary 隔离；默认图片走内置 ColPreviewImage
     const hasCustomColumnPreview =
       resolvedPreview?.plugin.renderColumnPreview &&
@@ -862,7 +1009,36 @@ const FolderColumnView: FunctionalComponent<Props> = ({
       {preview ? (
         <div class={`col-preview-panel${previewFocus ? ' kb-focus' : ''}`} data-preview-focus={previewFocus ? '1' : undefined}>
           <div class="col-preview-panel-header">
-            <span class="col-preview-panel-title">{preview.node.name}</span>
+            <span class="col-preview-panel-title">
+              {isPreviewEditable && colEditing && colUnsaved && (
+                <span style={{ color: 'var(--warning)' }}>● </span>
+              )}
+              {preview.node.name}
+            </span>
+            {isPreviewEditable && colEditing && colUnsaved && (
+              <button
+                type="button"
+                class="btn unsaved col-preview-save-btn"
+                data-testid="col-preview-save"
+                onClick={() => void handleColSave()}
+                disabled={colSaving}
+              >
+                {colSaving ? '保存中...' : '保存'}
+              </button>
+            )}
+            {isPreviewEditable && (
+              <button
+                type="button"
+                class={`col-preview-open-btn col-preview-edit-btn${colEditing ? ' active' : ''}`}
+                data-testid="col-preview-edit-toggle"
+                aria-label={colEditing ? '取消编辑' : '编辑'}
+                aria-pressed={colEditing}
+                title={colEditing ? '取消编辑' : '编辑'}
+                onClick={handleToggleColEdit}
+              >
+                <Icon name="pencil" size={14} aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
               class="col-preview-open-btn"

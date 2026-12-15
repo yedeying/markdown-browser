@@ -18,6 +18,7 @@ import { showToast } from './ui/Toast.js'
 import { getScroll, setScroll } from '../utils/scrollMemory.js'
 import { stickyScrollToEnd } from '../utils/scrollPin.js'
 import { findNodeByPath } from '../utils/treeNode.js'
+import { getMdDraft, setMdDraft, clearMdDraft } from '../utils/mdDraft.js'
 import { useDelayedFlag } from '../hooks/useDelayedFlag.js'
 import { mediaPlaylistForPath } from '../utils/galleryMedia.js'
 import { pluginRegistry, usePluginsVersion } from '../plugins/registry.js'
@@ -279,12 +280,23 @@ const ContentArea: FunctionalComponent<Props> = ({
     restoreScrollForRef.current = filePath ? { path: filePath, top: null } : null
   }, [filePath])
 
-  // content 就绪后同步编辑缓冲；未保存时不覆盖
+  // content 就绪后同步编辑缓冲；未保存时不覆盖；Markdown 存在未提交本地草稿时自动恢复而不改写磁盘
   useEffect(() => {
     if (contentReady && content !== null && !unsaved) {
+      if (!isShareMode && fileType === 'markdown' && filePath) {
+        const draft = getMdDraft(filePath)
+        if (draft !== null && draft !== content) {
+          setEditContent(draft)
+          setUnsaved(true)
+          return
+        }
+        if (draft === content) {
+          clearMdDraft(filePath)
+        }
+      }
       setEditContent(content)
     }
-  }, [content, contentReady, unsaved])
+  }, [content, contentReady, unsaved, filePath, fileType, isShareMode])
 
   // 未保存用本地缓冲；否则直接用已就绪的 content，避免 effect 晚一帧导致 raw 闪烁
   const editorValue = unsaved
@@ -333,8 +345,16 @@ const ContentArea: FunctionalComponent<Props> = ({
 
   const handleEditorChange = useCallback((value: string) => {
     setEditContent(value)
-    setUnsaved(value !== content)
-  }, [content])
+    const isDirty = value !== content
+    setUnsaved(isDirty)
+    if (filePath && fileType === 'markdown' && !isShareMode) {
+      if (isDirty) {
+        setMdDraft(filePath, value)
+      } else {
+        clearMdDraft(filePath)
+      }
+    }
+  }, [content, filePath, fileType, isShareMode])
 
   // 全选：调用 CodeMirror 的 selectAll
   const handleSelectAll = useCallback(() => {
@@ -365,6 +385,9 @@ const ContentArea: FunctionalComponent<Props> = ({
     const ok = await onSave(targetPath, snapshot)
     setSaving(false)
     if (ok) {
+      if (getFileType(targetPath) === 'markdown' && !isShareMode && getMdDraft(targetPath) === snapshot) {
+        clearMdDraft(targetPath)
+      }
       // 仅当仍在同一文件且保存期间用户未继续输入新内容时才清除 unsaved
       if (activeFilePathRef.current === targetPath && editContentRef.current === snapshot) {
         setUnsaved(false)
@@ -393,7 +416,11 @@ const ContentArea: FunctionalComponent<Props> = ({
     if (newContent !== base) {
       // 同步更新编辑框内容，保持编辑态一致
       setEditContent(newContent)
-      await onSave(filePath, newContent)
+      const ok = await onSave(filePath, newContent)
+      if (ok && fileType === 'markdown' && !isShareMode) {
+        clearMdDraft(filePath)
+        setUnsaved(false)
+      }
     }
   }, [filePath, editContent, content, onSave])
 
@@ -452,6 +479,9 @@ const ContentArea: FunctionalComponent<Props> = ({
   const handleExternalReload = useCallback(async () => {
     setExternalUpdatePending(false)
     setUnsaved(false)
+    if (filePath && fileType === 'markdown' && !isShareMode) {
+      clearMdDraft(filePath)
+    }
     const liveTop = contentBodyRef.current ? contentBodyRef.current.scrollTop : null
     if (filePath && liveTop !== null) setScroll(filePath, liveTop)
     restoreScrollForRef.current = filePath ? { path: filePath, top: liveTop } : null
@@ -459,7 +489,7 @@ const ContentArea: FunctionalComponent<Props> = ({
     if (reloaded === false && restoreScrollForRef.current?.path === filePath) {
       restoreScrollForRef.current = null
     }
-  }, [filePath, onSilentReload])
+  }, [filePath, fileType, isShareMode, onSilentReload])
 
   // 提示条：忽略 —— 保留本地未保存编辑，不重载
   const handleDismissExternalUpdate = useCallback(() => {
@@ -679,14 +709,14 @@ const ContentArea: FunctionalComponent<Props> = ({
     const handler = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 's') {
         e.preventDefault()
-        if (unsaved && (viewMode === 'edit' || viewMode === 'code-only')) {
+        if (unsaved && isEditable && onSave) {
           handleSave()
         }
       }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [unsaved, viewMode, handleSave])
+  }, [unsaved, isEditable, onSave, handleSave])
 
   // 分享弹窗
   const [shareDialogOpen, setShareDialogOpen] = useState(false)
@@ -1106,8 +1136,9 @@ const ContentArea: FunctionalComponent<Props> = ({
           />
         )
         : null
+      const previewContent = activePlugin?.id === 'builtin.markdown' && unsaved ? editorValue : content
       const renderMain = activePlugin?.renderMain
-      const mainNode = contentReady && content !== null && renderMain
+      const mainNode = contentReady && previewContent !== null && renderMain
         ? (
           <SafePluginSlot
             resetKey={`${activePlugin!.id}:main:${filePath}:${activePluginMode}`}
@@ -1115,7 +1146,7 @@ const ContentArea: FunctionalComponent<Props> = ({
             render={() => renderMain({
               filePath,
               fileName: fileName || filePath,
-              content,
+              content: previewContent,
               parsed: resolvedFile?.parsed ?? null,
               mode: activePluginMode,
               theme,
@@ -1129,7 +1160,7 @@ const ContentArea: FunctionalComponent<Props> = ({
           />
         )
         : null
-      const enableWidthDrag = activePlugin?.id === 'builtin.markdown' && contentReady && content !== null && content !== ''
+      const enableWidthDrag = activePlugin?.id === 'builtin.markdown' && contentReady && previewContent !== null && previewContent !== ''
       return (
         <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
           <div
@@ -1179,14 +1210,10 @@ const ContentArea: FunctionalComponent<Props> = ({
       )
     }
 
-    // Markdown 编辑模式（双栏）
+    // Markdown 编辑模式（双栏，无顶部分栏标题）
     return (
       <div class="editor-view">
         <div class="editor-pane">
-          <div class="pane-header">
-            <Icon name="file-text" size={14} aria-hidden="true" />
-            Markdown 源码
-          </div>
           <div class="editor-wrapper">
             <Editor
               key={filePath}
@@ -1199,10 +1226,6 @@ const ContentArea: FunctionalComponent<Props> = ({
           </div>
         </div>
         <div class="editor-pane">
-          <div class="pane-header">
-            <Icon name="eye" size={14} aria-hidden="true" />
-            实时预览
-          </div>
           <div class="preview-pane" ref={previewPaneRef}>
             <MarkdownPreview
               markdown={livePreviewMd}
@@ -1327,13 +1350,13 @@ const ContentArea: FunctionalComponent<Props> = ({
               )}
 
               {/* 非分享模式：保存按钮（有未保存修改时） */}
-              {!isShareMode && isSplitEditable && filePath && viewMode === 'edit' && unsaved && onSave && (
-                <button class="btn unsaved" onClick={handleSave} disabled={saving}>
-                  {saving ? '保存中...' : '保存'}
-                </button>
-              )}
-              {!isShareMode && !isSplitEditable && isEditable && filePath && onSave && unsaved && (
-                <button class="btn unsaved" onClick={handleSave} disabled={saving}>
+              {!isShareMode && isEditable && filePath && unsaved && onSave && (
+                <button
+                  class="btn unsaved"
+                  data-testid="file-save-btn"
+                  onClick={handleSave}
+                  disabled={saving}
+                >
                   {saving ? '保存中...' : '保存'}
                 </button>
               )}
@@ -1354,11 +1377,19 @@ const ContentArea: FunctionalComponent<Props> = ({
                     <>
                       <button
                         class={`btn ${viewMode === 'preview' ? 'active' : ''}`}
+                        data-testid="md-mode-preview"
                         onClick={() => setViewMode('preview')}
                       >预览</button>
                       <button
                         class={`btn ${viewMode === 'edit' ? 'active' : ''}`}
+                        data-testid="md-mode-split"
                         onClick={() => setViewMode('edit')}
+                        disabled={!contentReady}
+                      >分栏</button>
+                      <button
+                        class={`btn ${viewMode === 'code-only' ? 'active' : ''}`}
+                        data-testid="md-mode-edit"
+                        onClick={() => setViewMode('code-only')}
                         disabled={!contentReady}
                       >编辑</button>
                     </>
@@ -1439,6 +1470,11 @@ const ContentArea: FunctionalComponent<Props> = ({
                           <button
                             class={`header-dropdown-item${viewMode === 'edit' ? ' active' : ''}`}
                             onClick={() => { setViewMode('edit'); setMoreMenuOpen(false) }}
+                            disabled={!contentReady}
+                          >分栏模式</button>
+                          <button
+                            class={`header-dropdown-item${viewMode === 'code-only' ? ' active' : ''}`}
+                            onClick={() => { setViewMode('code-only'); setMoreMenuOpen(false) }}
                             disabled={!contentReady}
                           >编辑模式</button>
                         </>

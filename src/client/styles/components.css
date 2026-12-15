@@ -1793,6 +1793,17 @@ video.media-lightbox-media {
   border-color: var(--border);
   color: var(--accent);
 }
+.col-preview-edit-btn.active {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.col-preview-save-btn {
+  padding: 2px 8px;
+  font-size: 12px;
+  height: 24px;
+  line-height: 1;
+}
 
 /* ================================
    右键菜单（ContextMenu）
