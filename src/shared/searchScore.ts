@@ -19,6 +19,7 @@ function scoreSubsequence(origTarget: string, lowerTarget: string, token: string
   let score = 200
   let consecutive = 0
   let firstMatch = -1
+  let prevFound = -1
 
   for (let qi = 0; qi < token.length; qi++) {
     const ch = token[qi]
@@ -33,12 +34,13 @@ function scoreSubsequence(origTarget: string, lowerTarget: string, token: string
     }
     if (found === -1) return 0
     if (firstMatch === -1) firstMatch = found
-    if (qi > 0 && found === qi + firstMatch) {
+    if (qi > 0 && found === prevFound + 1) {
       // 连续匹配奖励
       consecutive++
     } else if (qi > 0) {
       consecutive = 0
     }
+    prevFound = found
     if (isWordBoundary(origTarget, found)) score += 16
     score += 4 + Math.min(consecutive * 8, 40)
   }
@@ -87,6 +89,11 @@ function scoreSingleToken(
     return { score: fuzzy, matchedName: true }
   }
 
+  const pathFuzzy = scoreSubsequence(relPathFromBase, lowerPath, token)
+  if (pathFuzzy > 0) {
+    return { score: Math.max(1, Math.min(199, pathFuzzy * 0.5)), matchedName: false }
+  }
+
   return { score: 0, matchedName: false }
 }
 
@@ -122,6 +129,27 @@ export function scoreFileMatch(relPathFromBase: string, fileName: string, rawQue
   return Math.max(1, avg + bonus - depthPenalty)
 }
 
+function matchSingleTokenIndices(text: string, token: string): number[] {
+  const lower = text.toLowerCase()
+  const subIdx = lower.indexOf(token)
+  if (subIdx !== -1) {
+    const out: number[] = []
+    for (let i = subIdx; i < subIdx + token.length; i++) out.push(i)
+    return out
+  }
+
+  let ti = 0
+  const seq: number[] = []
+  for (let qi = 0; qi < token.length; qi++) {
+    const ch = token[qi]
+    while (ti < lower.length && lower[ti] !== ch) ti++
+    if (ti >= lower.length) return []
+    seq.push(ti)
+    ti++
+  }
+  return seq
+}
+
 /**
  * 返回 text 中命中的字符下标集合（用于 <mark> 高亮）；优先高亮子串，其次高亮子序列。
  */
@@ -130,31 +158,51 @@ export function getMatchedCharIndices(text: string, query: string): Set<number> 
   const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
   if (!text || tokens.length === 0) return indices
 
-  const lower = text.toLowerCase()
   for (const tok of tokens) {
-    const subIdx = lower.indexOf(tok)
-    if (subIdx !== -1) {
-      for (let i = subIdx; i < subIdx + tok.length; i++) {
-        indices.add(i)
-      }
-      continue
+    for (const idx of matchSingleTokenIndices(text, tok)) {
+      indices.add(idx)
     }
-
-    // 回落到子序列匹配
-    let ti = 0
-    const seq: number[] = []
-    for (let qi = 0; qi < tok.length; qi++) {
-      const ch = tok[qi]
-      while (ti < lower.length && lower[ti] !== ch) ti++
-      if (ti >= lower.length) {
-        seq.length = 0
-        break
-      }
-      seq.push(ti)
-      ti++
-    }
-    for (const idx of seq) indices.add(idx)
   }
 
   return indices
+}
+
+/**
+ * 结合相对目录与文件名分别计算高亮下标（支持跨路径子序列如 a/b/c 匹配 ac）。
+ */
+export function getSplitPathMatchedIndices(
+  relPathFromBase: string,
+  fileName: string,
+  query: string,
+): { nameIndices: Set<number>; dirIndices: Set<number> } {
+  const nameIndices = new Set<number>()
+  const dirIndices = new Set<number>()
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (!fileName || tokens.length === 0) return { nameIndices, dirIndices }
+
+  const lastSlash = relPathFromBase.lastIndexOf('/')
+  const relDir = lastSlash === -1 ? '' : relPathFromBase.slice(0, lastSlash)
+  const fileStart = lastSlash === -1 ? 0 : lastSlash + 1
+
+  for (const tok of tokens) {
+    const nameHits = matchSingleTokenIndices(fileName, tok)
+    if (nameHits.length > 0) {
+      for (const idx of nameHits) nameIndices.add(idx)
+      continue
+    }
+    if (relDir) {
+      const dirHits = matchSingleTokenIndices(relDir, tok)
+      if (dirHits.length > 0) {
+        for (const idx of dirHits) dirIndices.add(idx)
+        continue
+      }
+      const fullHits = matchSingleTokenIndices(relPathFromBase, tok)
+      for (const idx of fullHits) {
+        if (idx < relDir.length) dirIndices.add(idx)
+        else if (idx >= fileStart) nameIndices.add(idx - fileStart)
+      }
+    }
+  }
+
+  return { nameIndices, dirIndices }
 }

@@ -186,3 +186,36 @@ test('QuickOpenModal uses configured searchMaxDepth in query and UI prompt', asy
   expect(parsed.searchParams.get('maxDepth')).toBe('6')
   expect(dom.document.querySelector('[data-testid="quick-open-list"]')?.textContent).toContain('前 6 层未找到匹配文件')
 })
+
+test('QuickOpenModal suppresses browser autofill and highlights cross-path fuzzy matches', async () => {
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify([
+      { filePath: 'a/b/c', fileName: 'c', matches: [] },
+    ]), { status: 200 })) as typeof fetch
+
+  await act(async () => {
+    render(h(QuickOpenModal, {
+      open: true,
+      onClose: () => {},
+      onSelectFile: () => {},
+      showHidden: false,
+      relativePoint: null,
+      dirName: 'root',
+    }), container)
+  })
+
+  const input = dom.document.querySelector('[data-testid="quick-open-input"]') as HTMLInputElement
+  expect(input.getAttribute('autocomplete')).toBe('off')
+  expect(input.getAttribute('aria-autocomplete')).toBe('none')
+
+  await act(async () => {
+    input.value = 'ac'
+    input.dispatchEvent(new dom.Event('input', { bubbles: true }) as unknown as Event)
+  })
+  await act(async () => { await new Promise((r) => setTimeout(r, 200)) })
+
+  const item = dom.document.querySelector('[data-testid="quick-open-item"]') as HTMLElement
+  expect(item).toBeTruthy()
+  expect(item.querySelector('.quick-open-name mark')?.textContent).toBe('c')
+  expect(item.querySelector('.quick-open-relpath mark')?.textContent).toBe('a')
+})

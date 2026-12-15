@@ -5,7 +5,7 @@ import type { FileNode, SearchResult } from '../../types.js'
 import { apiFetch, withHidden } from '../utils/fsApi.js'
 import { isHiddenPath } from '../utils/hiddenFiles.js'
 import { getFileIconName } from '../utils/nodeIcon.js'
-import { getMatchedCharIndices } from '../../shared/searchScore.js'
+import { getSplitPathMatchedIndices } from '../../shared/searchScore.js'
 import { usePref } from '../hooks/usePref.js'
 import Icon from './ui/Icon.js'
 
@@ -18,8 +18,7 @@ interface Props {
   dirName: string
 }
 
-function renderHighlightedText(text: string, query: string): JSX.Element[] | string {
-  const hits = getMatchedCharIndices(text, query)
+function renderHighlightedIndices(text: string, hits: Set<number>): JSX.Element[] | string {
   if (hits.size === 0) return text
   const parts: JSX.Element[] = []
   let i = 0
@@ -171,8 +170,17 @@ const QuickOpenModal: FunctionalComponent<Props> = ({
           <input
             ref={inputRef}
             type="text"
+            name="vmd-quick-open"
             class="quick-open-input"
             data-testid="quick-open-input"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellcheck={false}
+            aria-autocomplete="none"
+            data-form-type="other"
+            data-lpignore="true"
+            data-1p-ignore="true"
             placeholder="搜索文件名或相对路径..."
             value={query}
             onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
@@ -242,7 +250,11 @@ const QuickOpenModal: FunctionalComponent<Props> = ({
             </div>
           ) : (
             results.map((r, i) => {
+              const relFromAnchor = relativePoint && r.filePath.startsWith(relativePoint + '/')
+                ? r.filePath.slice(relativePoint.length + 1)
+                : r.filePath
               const relDir = getRelativeDirLabel(r.filePath, relativePoint)
+              const { nameIndices, dirIndices } = getSplitPathMatchedIndices(relFromAnchor, r.fileName, query)
               const active = i === activeIndex
               return (
                 <div
@@ -255,8 +267,8 @@ const QuickOpenModal: FunctionalComponent<Props> = ({
                   onClick={() => openResult(r)}
                 >
                   <Icon name={getFileIconName(r.fileName)} size={16} class="quick-open-file-icon" aria-hidden="true" />
-                  <span class="quick-open-name">{renderHighlightedText(r.fileName, query)}</span>
-                  <span class="quick-open-relpath">{renderHighlightedText(relDir, query)}</span>
+                  <span class="quick-open-name">{renderHighlightedIndices(r.fileName, nameIndices)}</span>
+                  <span class="quick-open-relpath">{renderHighlightedIndices(relDir, dirIndices)}</span>
                 </div>
               )
             })

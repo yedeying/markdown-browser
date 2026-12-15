@@ -25,8 +25,17 @@ const SearchBar: FunctionalComponent<Props> = ({
         <input
           ref={inputRef}
           type="text"
+          name="vmd-file-search"
           class="search-input"
           data-testid="search-input"
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellcheck={false}
+          aria-autocomplete="none"
+          data-form-type="other"
+          data-lpignore="true"
+          data-1p-ignore="true"
           placeholder={searchType === 'name' ? '搜索文件名 (⌘P)...' : '全文搜索...'}
           value={query}
           onInput={(e) => onQueryChange((e.target as HTMLInputElement).value)}

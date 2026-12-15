@@ -304,8 +304,17 @@ const Editor = forwardRef<EditorHandle, Props>(({ value, onChange, theme, readOn
           <input
             ref={findInputRef}
             type="text"
+            name="vmd-editor-find"
             class="editor-find-input"
             data-testid="editor-find-input"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellcheck={false}
+            aria-autocomplete="none"
+            data-form-type="other"
+            data-lpignore="true"
+            data-1p-ignore="true"
             placeholder="在全文中查找..."
             value={findQuery}
             onInput={(e) => {

@@ -30,6 +30,7 @@ import {
 } from '../utils/prefs.js'
 import type { AdminSettings, StartupMode } from '../../types.js'
 import Icon from './ui/Icon.js'
+import CustomSelect from './ui/CustomSelect.js'
 import { pluginRegistry, usePluginsVersion } from '../plugins/registry.js'
 import { usePluginPref } from '../plugins/prefs.js'
 import type { PluginSettingDef } from '../plugins/types.js'
@@ -122,18 +123,16 @@ const PluginSettingControl: FunctionalComponent<{ pluginId: string; setting: Plu
   }
 
   return (
-    <label class="settings-row">
+    <div class="settings-row">
       <span class="settings-label">{setting.label}</span>
-      <select
-        data-testid={`settings-plugin-${pluginId}-${setting.key}`}
+      <CustomSelect
+        testId={`settings-plugin-${pluginId}-${setting.key}`}
+        ariaLabel={setting.label}
         value={String(val)}
-        onChange={(e) => setVal(e.currentTarget.value)}
-      >
-        {(setting.options || []).map(({ value, label }) => (
-          <option value={value} key={value}>{label}</option>
-        ))}
-      </select>
-    </label>
+        options={(setting.options || []).map(({ value, label }) => ({ value, label }))}
+        onChange={(next) => setVal(next)}
+      />
+    </div>
   )
 }
 
@@ -211,6 +210,7 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
   useLayoutEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (event.defaultPrevented) return
         event.preventDefault()
         if (confirmReset) dismissResetConfirmation()
         else onClose()
@@ -391,44 +391,48 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
 
           <fieldset class="settings-group">
             <legend>阅读</legend>
-            <label class="settings-row">
+            <div class="settings-row">
               <span class="settings-label">内容宽度</span>
-              <select
+              <CustomSelect
+                ariaLabel="内容宽度"
+                testId="settings-reading-width"
                 value={readingWidthCustom !== null ? 'custom' : String(readingWidth)}
-                onChange={(event) => {
-                  const v = event.currentTarget.value
+                options={[
+                  ...(readingWidthCustom !== null
+                    ? [{ value: 'custom', label: `自定义 (${readingWidthCustom}px)` }]
+                    : []),
+                  { value: '720', label: '720px' },
+                  { value: '900', label: '900px' },
+                  { value: '1140', label: '1140px' },
+                  { value: 'full', label: '不限' },
+                ]}
+                onChange={(v) => {
                   if (v === 'custom') return
                   setReadingWidthCustom(null)
                   setReadingWidth(v === 'full' ? 'full' : Number(v) as ReadingWidthPref)
                 }}
-              >
-                {readingWidthCustom !== null && (
-                  <option value="custom">自定义 ({readingWidthCustom}px)</option>
-                )}
-                <option value="720">720px</option>
-                <option value="900">900px</option>
-                <option value="1140">1140px</option>
-                <option value="full">不限</option>
-              </select>
-            </label>
-            <label class="settings-row">
+              />
+            </div>
+            <div class="settings-row">
               <span class="settings-label">正文字号</span>
-              <select
+              <CustomSelect
+                ariaLabel="正文字号"
+                testId="settings-reading-font-size"
                 value={String(readingFontSize)}
-                onChange={(event) => setReadingFontSize(Number(event.currentTarget.value) as ReadingFontSizePref)}
-              >
-                {[14, 15, 16, 17].map((size) => <option value={size} key={size}>{size}px</option>)}
-              </select>
-            </label>
-            <label class="settings-row">
+                options={[14, 15, 16, 17].map((size) => ({ value: String(size), label: `${size}px` }))}
+                onChange={(v) => setReadingFontSize(Number(v) as ReadingFontSizePref)}
+              />
+            </div>
+            <div class="settings-row">
               <span class="settings-label">行高</span>
-              <select
+              <CustomSelect
+                ariaLabel="行高"
+                testId="settings-reading-line-height"
                 value={String(readingLineHeight)}
-                onChange={(event) => setReadingLineHeight(Number(event.currentTarget.value) as ReadingLineHeightPref)}
-              >
-                {[1.55, 1.7, 1.9].map((height) => <option value={height} key={height}>{height}</option>)}
-              </select>
-            </label>
+                options={[1.55, 1.7, 1.9].map((height) => ({ value: String(height), label: String(height) }))}
+                onChange={(v) => setReadingLineHeight(Number(v) as ReadingLineHeightPref)}
+              />
+            </div>
           </fieldset>
 
           {pluginsWithSettings.map((plugin) => (
@@ -442,41 +446,50 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
 
           <fieldset class="settings-group">
             <legend>文件浏览</legend>
-            <label class="settings-row">
+            <div class="settings-row">
               <span class="settings-label">默认视图</span>
-              <select
+              <CustomSelect
+                ariaLabel="默认视图"
+                testId="settings-folder-view"
                 value={folderView}
-                onChange={(event) => setFolderView(event.currentTarget.value as FolderViewPref)}
-              >
-                <option value="list">列表</option>
-                <option value="grid">网格</option>
-                <option value="column">分栏</option>
-                <option value="masonry">瀑布流</option>
-              </select>
-            </label>
-            <label class="settings-row">
+                options={[
+                  { value: 'list', label: '列表' },
+                  { value: 'grid', label: '网格' },
+                  { value: 'column', label: '分栏' },
+                  { value: 'masonry', label: '瀑布流' },
+                ]}
+                onChange={(v) => setFolderView(v as FolderViewPref)}
+              />
+            </div>
+            <div class="settings-row">
               <span class="settings-label">瀑布流列模式</span>
-              <select
+              <CustomSelect
+                ariaLabel="瀑布流列模式"
+                testId="settings-masonry-col-mode"
                 value={masonryColMode}
-                onChange={(event) => setMasonryColMode(event.currentTarget.value as MasonryColModePref)}
-              >
-                <option value="auto">自动</option>
-                <option value="size">窄/中/宽</option>
-                <option value="fixed">固定列数</option>
-              </select>
-            </label>
+                options={[
+                  { value: 'auto', label: '自动' },
+                  { value: 'size', label: '窄/中/宽' },
+                  { value: 'fixed', label: '固定列数' },
+                ]}
+                onChange={(v) => setMasonryColMode(v as MasonryColModePref)}
+              />
+            </div>
             {masonryColMode === 'size' && (
-              <label class="settings-row">
+              <div class="settings-row">
                 <span class="settings-label">瀑布流列宽</span>
-                <select
+                <CustomSelect
+                  ariaLabel="瀑布流列宽"
+                  testId="settings-masonry-col-size"
                   value={masonryColSize}
-                  onChange={(event) => setMasonryColSize(event.currentTarget.value as MasonryColSizePref)}
-                >
-                  <option value="narrow">窄</option>
-                  <option value="medium">中</option>
-                  <option value="wide">宽</option>
-                </select>
-              </label>
+                  options={[
+                    { value: 'narrow', label: '窄' },
+                    { value: 'medium', label: '中' },
+                    { value: 'wide', label: '宽' },
+                  ]}
+                  onChange={(v) => setMasonryColSize(v as MasonryColSizePref)}
+                />
+              </div>
             )}
             {masonryColMode === 'fixed' && (
               <div class="settings-row">
@@ -499,18 +512,19 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
                 onChange={(event) => setMasonryRecurse(event.currentTarget.checked)}
               />
             </label>
-            <label class="settings-row">
+            <div class="settings-row">
               <span class="settings-label">瀑布流图片</span>
-              <select
+              <CustomSelect
+                ariaLabel="瀑布流图片"
+                testId="settings-masonry-image-quality"
                 value={masonryImageQuality}
-                onChange={(event) =>
-                  setMasonryImageQuality(event.currentTarget.value as MasonryImageQualityPref)
-                }
-              >
-                <option value="thumb">缩略图</option>
-                <option value="original">原图</option>
-              </select>
-            </label>
+                options={[
+                  { value: 'thumb', label: '缩略图' },
+                  { value: 'original', label: '原图' },
+                ]}
+                onChange={(v) => setMasonryImageQuality(v as MasonryImageQualityPref)}
+              />
+            </div>
             <div class="settings-row">
               <span class="settings-label">瀑布流加载并发</span>
               <SettingsNumberStepper
@@ -537,23 +551,29 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
             <div class="settings-row">
               <span class="settings-label">默认排序</span>
               <div class="settings-inline-selects">
-                <select
-                  aria-label="排序字段"
+                <CustomSelect
+                  className="custom-select-inline"
+                  ariaLabel="排序字段"
+                  testId="settings-sort-field"
                   value={sort.field}
-                  onChange={(event) => setSort({ ...sort, field: event.currentTarget.value as SortField })}
-                >
-                  <option value="name">名称</option>
-                  <option value="type">类型</option>
-                  <option value="size">大小</option>
-                </select>
-                <select
-                  aria-label="排序方向"
+                  options={[
+                    { value: 'name', label: '名称' },
+                    { value: 'type', label: '类型' },
+                    { value: 'size', label: '大小' },
+                  ]}
+                  onChange={(v) => setSort({ ...sort, field: v as SortField })}
+                />
+                <CustomSelect
+                  className="custom-select-inline"
+                  ariaLabel="排序方向"
+                  testId="settings-sort-order"
                   value={sort.order}
-                  onChange={(event) => setSort({ ...sort, order: event.currentTarget.value as SortOrder })}
-                >
-                  <option value="asc">升序</option>
-                  <option value="desc">降序</option>
-                </select>
+                  options={[
+                    { value: 'asc', label: '升序' },
+                    { value: 'desc', label: '降序' },
+                  ]}
+                  onChange={(v) => setSort({ ...sort, order: v as SortOrder })}
+                />
               </div>
             </div>
             <label class="settings-row settings-toggle">
@@ -568,15 +588,16 @@ const SettingsDialog: FunctionalComponent<Props> = ({ onClose, currentMountAlias
 
           <fieldset class="settings-group">
             <legend>编辑器</legend>
-            <label class="settings-row">
+            <div class="settings-row">
               <span class="settings-label">字号</span>
-              <select
+              <CustomSelect
+                ariaLabel="编辑器字号"
+                testId="settings-editor-font-size"
                 value={String(editorFontSize)}
-                onChange={(event) => setEditorFontSize(Number(event.currentTarget.value) as EditorFontSizePref)}
-              >
-                {[13, 14, 15].map((size) => <option value={size} key={size}>{size}px</option>)}
-              </select>
-            </label>
+                options={[13, 14, 15].map((size) => ({ value: String(size), label: `${size}px` }))}
+                onChange={(v) => setEditorFontSize(Number(v) as EditorFontSizePref)}
+              />
+            </div>
           </fieldset>
 
           {mountConfigurable && <MountModeSection currentMountAlias={currentMountAlias} />}
@@ -757,18 +778,16 @@ const MountModeSection: FunctionalComponent<{ currentMountAlias?: string }> = ({
             还没有可用的挂载点。先切换到多挂载模式并重启服务，添加挂载点后才能指定单目录启动。
           </p>
         ) : (
-          <label class="settings-row">
+          <div class="settings-row">
             <span class="settings-label">启动挂载点</span>
-            <select
-              data-testid="mount-mode-alias"
+            <CustomSelect
+              testId="mount-mode-alias"
+              ariaLabel="启动挂载点"
               value={alias}
-              onChange={(event) => { setAlias(event.currentTarget.value); clearFeedback() }}
-            >
-              {settings.mounts.map((m) => (
-                <option value={m.alias} key={m.alias}>{m.name}（{m.alias}）</option>
-              ))}
-            </select>
-          </label>
+              options={settings.mounts.map((m) => ({ value: m.alias, label: `${m.name}（${m.alias}）` }))}
+              onChange={(next) => { setAlias(next); clearFeedback() }}
+            />
+          </div>
         )
       )}
 

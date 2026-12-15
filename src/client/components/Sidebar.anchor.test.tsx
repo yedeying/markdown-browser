@@ -353,3 +353,24 @@ test('shows outside-anchor banner immediately for root or outside URL even while
     expect(banner?.textContent).toContain('当前位置在锚点外')
   }
 })
+
+test('sidebar search input disables browser autofill', () => {
+  act(() => render(h(Sidebar, {
+    tree: sampleTree,
+    currentPath: null,
+    onSelect: () => {},
+    query: '',
+    onQueryChange: () => {},
+    searchType: 'name',
+    onTypeChange: () => {},
+    searchResults: null,
+    searchLoading: false,
+    dirName: 'root',
+    showHidden: false,
+    onToggleShowHidden: () => {},
+  }), container))
+
+  const searchInput = container.querySelector('[data-testid="search-input"]') as HTMLInputElement
+  expect(searchInput.getAttribute('autocomplete')).toBe('off')
+  expect(searchInput.getAttribute('aria-autocomplete')).toBe('none')
+})
