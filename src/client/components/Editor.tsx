@@ -64,12 +64,34 @@ const searchDecoField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 })
 
+function extractClipboardImages(dt: DataTransfer | null): File[] {
+  if (!dt) return []
+  const files: File[] = []
+  if (dt.items) {
+    for (let i = 0; i < dt.items.length; i++) {
+      const item = dt.items[i]
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile()
+        if (f) files.push(f)
+      }
+    }
+  }
+  if (files.length === 0 && dt.files) {
+    for (let i = 0; i < dt.files.length; i++) {
+      const f = dt.files[i]
+      if (f.type.startsWith('image/')) files.push(f)
+    }
+  }
+  return files
+}
+
 interface Props {
   value: string
   onChange?: (value: string) => void
   theme: 'dark' | 'light'
   readOnly?: boolean
   language?: string  // 'markdown' | 'javascript' | 'typescript' | 'css' | 'html' | 'json' | 'plaintext'
+  onPasteImage?: (file: File) => Promise<string | null>
 }
 
 export interface EditorHandle {
@@ -78,11 +100,14 @@ export interface EditorHandle {
   getSelection: () => string
 }
 
-const Editor = forwardRef<EditorHandle, Props>(({ value, onChange, theme, readOnly, language }, ref) => {
+const Editor = forwardRef<EditorHandle, Props>(({ value, onChange, theme, readOnly, language, onPasteImage }, ref) => {
   const containerRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
+  const onPasteImageRef = useRef(onPasteImage)
+  onPasteImageRef.current = onPasteImage
+  const pasteSeqRef = useRef(0)
   /** 正在把外部 value 写入 CM，避免再触发 onChange → 回写打架 */
   const applyingExternalRef = useRef(false)
 
@@ -170,7 +195,47 @@ const Editor = forwardRef<EditorHandle, Props>(({ value, onChange, theme, readOn
       EditorView.domEventHandlers({
         blur: (_event, view) => {
           formatWithPrettier(view)
-        }
+        },
+        paste: (event, view) => {
+          const upload = onPasteImageRef.current
+          if (readOnly || !isMarkdown || !upload) return false
+          const images = extractClipboardImages(event.clipboardData)
+          if (images.length === 0) return false
+          event.preventDefault()
+
+          const placeholders = images.map((_, idx) => {
+            const token = `vmd-paste-${++pasteSeqRef.current}-${idx}`
+            return `![Uploading...](${token})`
+          })
+          const combined = placeholders.join('\n')
+          const sel = view.state.selection.main
+          const insertFrom = sel.from
+          view.dispatch({
+            changes: { from: sel.from, to: sel.to, insert: combined },
+            selection: { anchor: insertFrom + combined.length },
+          })
+
+          void Promise.all(
+            images.map(async (file, idx) => {
+              const placeholder = placeholders[idx]
+              let relativePath: string | null = null
+              try {
+                relativePath = await upload(file)
+              } catch {
+                relativePath = null
+              }
+              if (viewRef.current !== view) return
+              const doc = view.state.doc.toString()
+              const pos = doc.indexOf(placeholder)
+              if (pos === -1) return
+              const replacement = relativePath ? `![](${relativePath})` : ''
+              view.dispatch({
+                changes: { from: pos, to: pos + placeholder.length, insert: replacement },
+              })
+            }),
+          )
+          return true
+        },
       }),
       EditorState.readOnly.of(readOnly ?? false),
     ]

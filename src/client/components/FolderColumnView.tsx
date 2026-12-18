@@ -6,7 +6,7 @@ import { getMdDraft, setMdDraft, clearMdDraft } from '../utils/mdDraft.js'
 import { showToast } from './ui/Toast.js'
 import { useLongPress } from '../hooks/useLongPress.js'
 import Editor from './Editor.js'
-import { apiFetch, displayAssetUrl } from '../utils/fsApi.js'
+import { apiFetch, displayAssetUrl, fsApi } from '../utils/fsApi.js'
 import { filterVisible, isHiddenPath } from '../utils/hiddenFiles.js'
 import { sortNodes } from '../utils/sortNodes.js'
 import type { SortField, SortOrder } from '../utils/prefs.js'
@@ -706,6 +706,17 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   const handleColSaveRef = useRef(handleColSave)
   handleColSaveRef.current = handleColSave
 
+  const handleColPasteImage = useCallback(async (file: File): Promise<string | null> => {
+    const p = previewRef.current
+    if (!p || shareMode || getFileType(p.node.name) !== 'markdown') return null
+    const res = await fsApi.pasteImage(p.node.path, file)
+    if (!res.ok) {
+      showToast(`图片粘贴失败: ${res.error}`, 'error')
+      return null
+    }
+    return res.relativePath
+  }, [shareMode])
+
   // 列内编辑态支持 Cmd/Ctrl+S 手动保存
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -888,6 +899,7 @@ const FolderColumnView: FunctionalComponent<Props> = ({
             theme={theme}
             readOnly={false}
             language={getEditorLang(p.node.name, colEditContent)}
+            onPasteImage={!shareMode && getFileType(p.node.name) === 'markdown' ? handleColPasteImage : undefined}
           />
         </div>
       )

@@ -343,4 +343,28 @@ export const fsApi = {
 
   uploadCancelSession: (uploadId: string) =>
     del('/api/fs/upload/session', { uploadId }),
+
+  /** Markdown 编辑粘贴图片：按内容哈希存至同级 assets/ 目录 */
+  pasteImage: async (
+    sourcePath: string,
+    file: File | Blob,
+  ): Promise<FsResult<{ path: string; relativePath: string; hash: string }>> => {
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': file.type || 'image/png',
+        'X-Vmd-Source-Path': encodeURIComponent(sourcePath),
+      }
+      if (file instanceof File && file.name) {
+        headers['X-Vmd-Filename'] = encodeURIComponent(file.name)
+      }
+      const res = await apiFetch('/api/fs/paste-image', {
+        method: 'POST',
+        headers,
+        body: file,
+      })
+      return await res.json() as FsResult<{ path: string; relativePath: string; hash: string }>
+    } catch (e) {
+      return { ok: false, error: String(e) }
+    }
+  },
 }

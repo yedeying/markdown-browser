@@ -3,6 +3,7 @@ import { stream } from 'hono/streaming'
 import { readdirSync, statSync, readFileSync, writeFileSync, realpathSync, existsSync } from 'fs'
 import { promises as fsp } from 'node:fs'
 import { join, relative, basename, extname, dirname, resolve, sep } from 'path'
+import { createHash } from 'node:crypto'
 import type { FileNode, SearchResult, AuthConfig } from '../../types.js'
 import { createDirWatcher } from '../watcher.js'
 import { createAuthMiddleware, createAuthRoutes, sameOriginWriteGuard } from '../auth.js'
@@ -1390,6 +1391,93 @@ export function createDirRouter(
   function normalizeUploadPath(raw: string): string {
     return raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')
   }
+
+  const PASTE_IMAGE_MIME_EXT: Record<string, string> = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/gif': 'gif',
+    'image/webp': 'webp',
+    'image/svg+xml': 'svg',
+    'image/bmp': 'bmp',
+    'image/avif': 'avif',
+    'image/heic': 'heic',
+    'image/heif': 'heif',
+  }
+  const PASTE_IMAGE_ALLOWED_EXTS = new Set(Object.values(PASTE_IMAGE_MIME_EXT))
+
+  function resolvePasteImageExt(contentType: string, filename?: string): string | null {
+    const mime = contentType.split(';')[0].trim().toLowerCase()
+    if (PASTE_IMAGE_MIME_EXT[mime]) return PASTE_IMAGE_MIME_EXT[mime]
+    if (filename && (!mime || mime === 'application/octet-stream' || mime.startsWith('image/'))) {
+      let ext = extname(filename).slice(1).toLowerCase()
+      if (ext === 'jpeg') ext = 'jpg'
+      if (PASTE_IMAGE_ALLOWED_EXTS.has(ext)) return ext
+    }
+    if (mime.startsWith('image/')) return 'png'
+    return null
+  }
+
+  // POST /api/fs/paste-image — Markdown 粘贴图片：按内容哈希存至同目录 assets/ 子目录
+  app.post('/api/fs/paste-image', async (c) => {
+    try {
+      const rawSource = c.req.header('X-Vmd-Source-Path') || ''
+      const decodedSource = safeDecodeURIComponent(rawSource)
+      if (decodedSource === null) {
+        return c.json({ ok: false, error: '非法路径', code: 'BAD_PATH' }, 400)
+      }
+      const sourcePath = normalizeUploadPath(decodedSource)
+      if (!sourcePath || hasParentTraversalSegment(sourcePath)) {
+        return c.json({ ok: false, error: '非法路径', code: 'BAD_PATH' }, 400)
+      }
+      if (anyReserved(sourcePath) || isUploadStagingPath(sourcePath)) {
+        return c.json({ ok: false, error: RESERVED_ERROR, code: 'RESERVED' }, 403)
+      }
+
+      const rawName = c.req.header('X-Vmd-Filename') || ''
+      const decodedName = rawName ? safeDecodeURIComponent(rawName) || undefined : undefined
+      const ext = resolvePasteImageExt(c.req.header('Content-Type') || '', decodedName)
+      if (!ext) {
+        return c.json({ ok: false, error: '不支持的图片格式' }, 400)
+      }
+
+      const declaredLen = Number(c.req.header('content-length') || '')
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_FILE_SIZE) {
+        return c.json({ ok: false, error: `文件过大（最大 ${MAX_FILE_SIZE} 字节）` }, 413)
+      }
+      const buf = new Uint8Array(await c.req.arrayBuffer())
+      if (buf.byteLength === 0) {
+        return c.json({ ok: false, error: '空图片文件' }, 400)
+      }
+      if (buf.byteLength > MAX_FILE_SIZE) {
+        return c.json({ ok: false, error: `文件过大（最大 ${MAX_FILE_SIZE} 字节）` }, 413)
+      }
+
+      const hash = createHash('sha256').update(buf).digest('hex').slice(0, 16)
+      const slashIdx = sourcePath.lastIndexOf('/')
+      const parentDir = slashIdx === -1 ? '' : sourcePath.slice(0, slashIdx)
+      const relAsset = parentDir ? `${parentDir}/assets/${hash}.${ext}` : `assets/${hash}.${ext}`
+      assertSafe(relAsset, basePath, false)
+
+      const writtenPath = writeSingleUpload(basePath, relAsset, buf, true)
+      afterTreeMutation({ paths: [writtenPath] })
+      return c.json({
+        ok: true,
+        path: writtenPath,
+        relativePath: `./assets/${hash}.${ext}`,
+        hash,
+      })
+    } catch (e: unknown) {
+      if (e instanceof PathForbiddenError) {
+        return c.json({ ok: false, error: 'Forbidden' }, 403)
+      }
+      const err = e as { code?: string; message?: string }
+      if (err.code === 'RESERVED') {
+        return c.json({ ok: false, error: RESERVED_ERROR, code: 'RESERVED' }, 403)
+      }
+      return c.json({ ok: false, error: err.message || '图片保存失败' }, 400)
+    }
+  })
 
   // POST /api/fs/upload — 小文件整包上传
   app.post('/api/fs/upload', async (c) => {

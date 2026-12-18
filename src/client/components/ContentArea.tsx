@@ -7,7 +7,7 @@ import FolderBreadcrumb from './FolderBreadcrumb.js'
 import { getFileType, getEditorLang, isBinaryContent } from '../utils/fileType.js'
 import type { FileNode } from '../../types.js'
 import ShareDialog from './ShareDialog.js'
-import { apiFetch, getSharePrefix } from '../utils/fsApi.js'
+import { apiFetch, fsApi, getSharePrefix } from '../utils/fsApi.js'
 import { downloadSingleFile } from '../utils/download.js'
 import Icon from './ui/Icon.js'
 import Skeleton from './ui/Skeleton.js'
@@ -355,6 +355,16 @@ const ContentArea: FunctionalComponent<Props> = ({
       }
     }
   }, [content, filePath, fileType, isShareMode])
+
+  const handlePasteImage = useCallback(async (file: File): Promise<string | null> => {
+    if (!filePath || isShareMode || fileType !== 'markdown') return null
+    const res = await fsApi.pasteImage(filePath, file)
+    if (!res.ok) {
+      showToast(`图片粘贴失败: ${res.error}`, 'error')
+      return null
+    }
+    return res.relativePath
+  }, [filePath, isShareMode, fileType])
 
   // 全选：调用 CodeMirror 的 selectAll
   const handleSelectAll = useCallback(() => {
@@ -1112,6 +1122,7 @@ const ContentArea: FunctionalComponent<Props> = ({
               onChange={handleEditorChange}
               theme={theme}
               language={getEditorLang(filePath, content)}
+              onPasteImage={!isShareMode && fileType === 'markdown' && filePath ? handlePasteImage : undefined}
             />
           </div>
         </div>
@@ -1222,6 +1233,7 @@ const ContentArea: FunctionalComponent<Props> = ({
               onChange={handleEditorChange}
               theme={theme}
               language="markdown"
+              onPasteImage={!isShareMode && fileType === 'markdown' && filePath ? handlePasteImage : undefined}
             />
           </div>
         </div>
