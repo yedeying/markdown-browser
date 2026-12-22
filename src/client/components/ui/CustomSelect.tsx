@@ -111,7 +111,7 @@ const CustomSelect: FunctionalComponent<Props> = ({
     const handleScroll = (e: Event) => {
       const target = e.target as Node | null
       if (target && menuRef.current?.contains(target)) return
-      setOpen(false)
+      updatePosition()
     }
     const handleResize = () => setOpen(false)
 
@@ -123,7 +123,7 @@ const CustomSelect: FunctionalComponent<Props> = ({
       window.removeEventListener('scroll', handleScroll, true)
       window.removeEventListener('resize', handleResize)
     }
-  }, [open])
+  }, [open, updatePosition])
 
   useEffect(() => {
     if (!open) return

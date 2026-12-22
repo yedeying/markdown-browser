@@ -5,13 +5,12 @@ import { join } from 'node:path'
 test('2a: folder skeleton shows during lazy children load, then folder-view replaces it; switching away from a file preview leaves no stale markdown-preview', async ({ page }) => {
   await page.goto('/')
 
-  // 根 depth=1 已带上 notes 的一层 children（sub 尚无 children）。
-  // 必须同时拦住 notes 与 notes/sub：否则 loadChildren(notes) 的 depth=1 会提前填好
-  // sub.children，点进 sub 时就看不到骨架。
+  // fetchLevel 已改为 depth=0 懒加载单层：只拦住 notes/sub，让点 notes 时正常拉取
+  // 并展示 sub（此时 sub.children 为 undefined），点进 sub 才会看到骨架。
   const lazyFetchMatcher = (url: URL) => {
     if (url.pathname !== '/api/files') return false
     const path = url.searchParams.get('path')
-    return path === 'notes' || path === 'notes/sub'
+    return path === 'notes/sub'
   }
 
   let releaseGate: () => void
@@ -49,7 +48,7 @@ test('2a: folder skeleton shows during lazy children load, then folder-view repl
 test('2a-failure: a failed folder children load shows an error with retry, not an endless skeleton', async ({ page }) => {
   let blocked = true
   await page.route(
-    (url) => url.pathname === '/api/files' && ['notes', 'notes/sub'].includes(url.searchParams.get('path') ?? ''),
+    (url) => url.pathname === '/api/files' && url.searchParams.get('path') === 'notes/sub',
     async (route) => (blocked ? route.abort('failed') : route.continue()),
   )
 
