@@ -200,6 +200,16 @@ async function openSettings(page: import('@playwright/test').Page) {
   return page.getByRole('dialog', { name: '设置' })
 }
 
+async function chooseCustomOption(
+  page: import('@playwright/test').Page,
+  dialog: import('@playwright/test').Locator,
+  label: string,
+  value: string,
+) {
+  await dialog.getByRole('combobox', { name: label }).click()
+  await page.getByRole('listbox', { name: label }).locator(`[data-value="${value}"]`).click()
+}
+
 test('settings opens from the header and closes with Escape', async ({ page }) => {
   const dialog = await openSettings(page)
   await expect(dialog).toBeVisible()
@@ -219,9 +229,9 @@ test('settings applies theme, accent, and reading preferences immediately', asyn
     el.style.getPropertyValue('--accent'),
   )).toBe('#0969da')
 
-  await dialog.getByLabel('内容宽度').selectOption('1140')
-  await dialog.getByLabel('正文字号').selectOption('17')
-  await dialog.getByLabel('行高').selectOption('1.9')
+  await chooseCustomOption(page, dialog, '内容宽度', '1140')
+  await chooseCustomOption(page, dialog, '正文字号', '17')
+  await chooseCustomOption(page, dialog, '行高', '1.9')
   await expect.poll(() => page.locator('html').evaluate((el) => ({
     width: el.style.getPropertyValue('--reading-width'),
     fontSize: el.style.getPropertyValue('--reading-font-size'),
@@ -236,7 +246,7 @@ test('settings synchronizes hidden files and the existing folder view without re
   await dialog.getByLabel('显示隐藏文件').check()
   await expect(page.locator('[data-testid="tree-node-.hidden-note.md"]')).toBeVisible()
 
-  await dialog.getByLabel('默认视图').selectOption('grid')
+  await chooseCustomOption(page, dialog, '默认视图', 'grid')
   await page.keyboard.press('Escape')
   await expect(page.locator('.folder-grid')).toBeVisible()
   await expect(page.locator('[data-testid="view-btn-grid"]')).toHaveClass(/active/)

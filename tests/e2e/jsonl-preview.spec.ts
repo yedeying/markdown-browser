@@ -38,6 +38,10 @@ test('empty .md shows empty-file state and allows edit', async ({ page }) => {
   const editBtn = page.locator('.desktop-btn-group button', { hasText: '编辑' })
   await expect(editBtn).toBeEnabled()
   await editBtn.click()
+  await expect(page.locator('.code-only-view .cm-editor')).toBeVisible()
+
+  const splitBtn = page.locator('.desktop-btn-group button', { hasText: '分栏' })
+  await splitBtn.click()
   await expect(page.locator('.editor-view .cm-editor')).toBeVisible()
 })
 
