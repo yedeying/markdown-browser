@@ -28,33 +28,62 @@ const DiffFileList: FunctionalComponent<Props> = ({ items, activeId, onSelect })
   }, [activeId])
 
   if (items.length <= 1) return null
+
+  const renderItem = (item: DiffSessionItem) => {
+    const badge = STATUS_BADGE[item.status]
+    const active = item.id === activeId
+    const stageCls =
+      item.stage === 'staged'
+        ? 'is-staged'
+        : item.stage === 'unstaged' || item.stage === 'untracked'
+          ? 'is-unstaged'
+          : badge.cls
+    const stageTitle =
+      item.stage === 'staged'
+        ? `${badge.title}（已暂存）`
+        : item.stage === 'unstaged' || item.stage === 'untracked'
+          ? `${badge.title}（未暂存）`
+          : badge.title
+    return (
+      <button
+        key={item.id}
+        type="button"
+        class={`diff-file-item${active ? ' active' : ''}`}
+        data-testid={`diff-file-item-${item.id}`}
+        data-stage={item.stage}
+        onClick={() => onSelect(item.id)}
+        title={item.label}
+      >
+        <span class={`diff-status-badge ${stageCls}`} title={stageTitle}>
+          {badge.code}
+        </span>
+        <span class="diff-file-item-name">{item.label}</span>
+        <span class="diff-file-item-stats">
+          {item.addedLines > 0 && <span class="diff-stat-add">+{item.addedLines}</span>}
+          {item.removedLines > 0 && <span class="diff-stat-del">-{item.removedLines}</span>}
+        </span>
+      </button>
+    )
+  }
+
+  const stagedItems = items.filter((item) => item.stage === 'staged')
+  const unstagedItems = items.filter((item) => item.stage !== 'staged')
+  const showGroups = stagedItems.length > 0 && unstagedItems.length > 0
+
   return (
     <aside class="diff-file-list" data-testid="diff-file-list" aria-label="变更文件列表">
       <div class="diff-file-list-header">变更文件（{items.length}）</div>
       <div class="diff-file-list-body" ref={listRef}>
-        {items.map((item) => {
-          const badge = STATUS_BADGE[item.status]
-          const active = item.id === activeId
-          return (
-            <button
-              key={item.id}
-              type="button"
-              class={`diff-file-item${active ? ' active' : ''}`}
-              data-testid={`diff-file-item-${item.id}`}
-              onClick={() => onSelect(item.id)}
-              title={item.label}
-            >
-              <span class={`diff-status-badge ${badge.cls}`} title={badge.title}>
-                {badge.code}
-              </span>
-              <span class="diff-file-item-name">{item.label}</span>
-              <span class="diff-file-item-stats">
-                {item.addedLines > 0 && <span class="diff-stat-add">+{item.addedLines}</span>}
-                {item.removedLines > 0 && <span class="diff-stat-del">-{item.removedLines}</span>}
-              </span>
-            </button>
-          )
-        })}
+        {showGroups ? (
+          <>
+            <div class="diff-file-group-label is-staged">已暂存（{stagedItems.length}）</div>
+            {stagedItems.map(renderItem)}
+            <div class="diff-file-group-label is-unstaged">未暂存（{unstagedItems.length}）</div>
+            {unstagedItems.map(renderItem)}
+          </>
+        ) : (
+          items.map(renderItem)
+        )}
       </div>
     </aside>
   )

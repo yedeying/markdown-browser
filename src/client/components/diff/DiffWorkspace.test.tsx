@@ -193,3 +193,68 @@ test('patch mode renders empty new file state clearly', async () => {
 
   expect(container.querySelector('[data-testid="diff-empty-new-file"]')?.textContent).toContain('新增空文件')
 })
+
+test('patchSections shows green badges for staged M/A and red badges for unstaged/untracked changes', async () => {
+  await act(async () => render(h(DiffWorkspace, {
+    kind: 'patch',
+    patchSections: [
+      {
+        stage: 'staged',
+        content: [
+          'diff --git a/staged-mod.ts b/staged-mod.ts',
+          '--- a/staged-mod.ts',
+          '+++ b/staged-mod.ts',
+          '@@ -1 +1 @@',
+          '-old',
+          '+new',
+          'diff --git a/staged-new.ts b/staged-new.ts',
+          'new file mode 100644',
+          '--- /dev/null',
+          '+++ b/staged-new.ts',
+          '@@ -0,0 +1 @@',
+          '+added',
+        ].join('\n'),
+      },
+      {
+        stage: 'unstaged',
+        content: [
+          'diff --git a/unstaged-mod.ts b/unstaged-mod.ts',
+          '--- a/unstaged-mod.ts',
+          '+++ b/unstaged-mod.ts',
+          '@@ -1 +1 @@',
+          '-a',
+          '+b',
+        ].join('\n'),
+      },
+      {
+        stage: 'untracked',
+        content: [
+          'diff --git a/untracked-new.md b/untracked-new.md',
+          'new file mode 100644',
+          '--- /dev/null',
+          '+++ b/untracked-new.md',
+          '@@ -0,0 +1 @@',
+          '+# title',
+        ].join('\n'),
+      },
+    ],
+    theme: 'dark',
+  }), container))
+
+  const groups = Array.from(container.querySelectorAll('.diff-file-group-label')).map((el) => el.textContent)
+  expect(groups).toEqual(['已暂存（2）', '未暂存（2）'])
+
+  const items = Array.from(container.querySelectorAll('.diff-file-item'))
+  expect(items).toHaveLength(4)
+
+  const badge = (i: number) => items[i].querySelector('.diff-status-badge')!
+  expect(badge(0).textContent).toBe('M')
+  expect(badge(0).classList.contains('is-staged')).toBe(true)
+  expect(badge(1).textContent).toBe('A')
+  expect(badge(1).classList.contains('is-staged')).toBe(true)
+
+  expect(badge(2).textContent).toBe('M')
+  expect(badge(2).classList.contains('is-unstaged')).toBe(true)
+  expect(badge(3).textContent).toBe('A')
+  expect(badge(3).classList.contains('is-unstaged')).toBe(true)
+})

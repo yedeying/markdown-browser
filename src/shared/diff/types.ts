@@ -6,11 +6,18 @@ export type DiffSessionKind =
   | 'folder'
 
 export type DiffItemStatus = 'modified' | 'added' | 'deleted' | 'renamed' | 'conflict'
+export type DiffGitStage = 'staged' | 'unstaged' | 'untracked'
+
+export interface DiffPatchSection {
+  stage?: DiffGitStage
+  content: string
+}
 
 export interface DiffSessionItem {
   id: string
   label: string
   status: DiffItemStatus
+  stage?: DiffGitStage
   addedLines: number
   removedLines: number
   leftPath?: string
@@ -36,6 +43,7 @@ export interface DiffSessionPayload {
   base?: DiffSidePayload
   output?: DiffSidePayload
   patchContent?: string
+  patchSections?: DiffPatchSection[]
 }
 
 export interface InlineSpan {
@@ -85,6 +93,7 @@ export interface DiffFilePatch {
   newPath: string
   displayPath: string
   status: DiffItemStatus
+  stage?: DiffGitStage
   isBinary: boolean
   addedLines: number
   removedLines: number

@@ -212,7 +212,13 @@ export function createDiffRouter(
         diffConfig.patchContent !== undefined
           ? diffConfig.patchContent
           : (patchAbs && existsSync(patchAbs) ? readFileSync(patchAbs, 'utf-8') : '')
-      return { kind: 'patch', title, items: [], patchContent }
+      return {
+        kind: 'patch',
+        title,
+        items: [],
+        patchContent,
+        patchSections: diffConfig.patchSections,
+      }
     }
 
     if (diffConfig.kind === 'conflict-file') {

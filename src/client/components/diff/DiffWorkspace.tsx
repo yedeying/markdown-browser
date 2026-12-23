@@ -16,6 +16,7 @@ import type {
   ConflictChoice,
   ConflictHunk,
   DiffHunk,
+  DiffPatchSection,
   DiffSessionItem,
   DiffSessionKind,
   HistoryStack,
@@ -56,6 +57,7 @@ export interface DiffWorkspaceProps {
   outputContent?: string
   /** patch (.diff / .patch) */
   patchContent?: string
+  patchSections?: DiffPatchSection[]
   /** 持久化回调（返回 true 表示写盘成功） */
   onSave?: (side: 'left' | 'right' | 'output', content: string) => Promise<boolean>
   /** Web 双文件模式互换/关闭/选文件 */
@@ -92,6 +94,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
   leftWritable = false,
   rightWritable = false,
   patchContent = '',
+  patchSections,
   onSave,
   onSwap,
   onPickFile,
@@ -127,10 +130,19 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
   }, [kind, leftPath, rightPath, leftContent, rightContent])
 
   // ── patch 状态 ──
-  const patchFiles = useMemo(
-    () => (kind === 'patch' ? parseUnifiedDiff(patchContent) : []),
-    [kind, patchContent],
-  )
+  const patchFiles = useMemo(() => {
+    if (kind !== 'patch') return []
+    if (patchSections && patchSections.length > 0) {
+      return patchSections.flatMap((sec, secIdx) =>
+        parseUnifiedDiff(sec.content).map((file) => ({
+          ...file,
+          stage: sec.stage,
+          id: `patch-${sec.stage ?? 'plain'}-${secIdx}-${file.id}`,
+        })),
+      )
+    }
+    return parseUnifiedDiff(patchContent)
+  }, [kind, patchContent, patchSections])
   const [activePatchFileId, setActivePatchFileId] = useState<string | null>(null)
   const activePatchFile = useMemo(
     () => patchFiles.find((f) => f.id === activePatchFileId) ?? patchFiles[0] ?? null,
@@ -140,7 +152,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
     if (kind === 'patch') {
       setActivePatchFileId(patchFiles[0]?.id ?? null)
     }
-  }, [kind, patchContent])
+  }, [kind, patchContent, patchSections])
 
   // ── conflict-file 状态 ──
   const parsedConflict = useMemo(
@@ -546,6 +558,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
         id: f.id,
         label: f.displayPath,
         status: f.status,
+        stage: f.stage,
         addedLines: f.addedLines,
         removedLines: f.removedLines,
       })),
@@ -867,15 +880,27 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
                 onSelectHunk={setActiveHunkId}
                 isBinary={activePatchFile.isBinary}
                 fileStatus={activePatchFile.status}
-                headerNote={
-                  activePatchFile.status === 'renamed'
-                    ? `重命名：${activePatchFile.oldPath} → ${activePatchFile.newPath}`
-                    : activePatchFile.status === 'added'
-                      ? `新增文件：${activePatchFile.displayPath}`
-                      : activePatchFile.status === 'deleted'
-                        ? `已删除文件：${activePatchFile.displayPath}`
-                        : undefined
-                }
+                headerNote={(() => {
+                  const stageSuffix =
+                    activePatchFile.stage === 'staged'
+                      ? '（已暂存）'
+                      : activePatchFile.stage === 'unstaged' || activePatchFile.stage === 'untracked'
+                        ? '（未暂存）'
+                        : ''
+                  if (activePatchFile.status === 'renamed') {
+                    return `重命名${stageSuffix}：${activePatchFile.oldPath} → ${activePatchFile.newPath}`
+                  }
+                  if (activePatchFile.status === 'added') {
+                    return `新增文件${stageSuffix}：${activePatchFile.displayPath}`
+                  }
+                  if (activePatchFile.status === 'deleted') {
+                    return `已删除文件${stageSuffix}：${activePatchFile.displayPath}`
+                  }
+                  if (activePatchFile.status === 'modified' && activePatchFile.stage === 'staged') {
+                    return `已暂存修改：${activePatchFile.displayPath}`
+                  }
+                  return undefined
+                })()}
               />
             ) : (
               <div class="diff-empty-state">补丁文件为空或格式无法识别</div>

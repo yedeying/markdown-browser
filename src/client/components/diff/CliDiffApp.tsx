@@ -94,6 +94,7 @@ const CliDiffApp: FunctionalComponent<Props> = ({ theme, onThemeToggle }) => {
           outputLabel={session.output?.label}
           outputContent={session.output?.content}
           patchContent={session.patchContent}
+          patchSections={session.patchSections}
           onSave={handleSave}
           onFinish={(action, resolved) => void handleFinish(action, resolved)}
           theme={theme}

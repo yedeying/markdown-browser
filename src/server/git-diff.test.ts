@@ -72,4 +72,26 @@ test('collectGitRepoDiff includes modified tracked files, untracked files, and e
   const trackedFiles = parseUnifiedDiff(trackedOnly!.patchContent)
   expect(trackedFiles).toHaveLength(1)
   expect(trackedFiles[0].displayPath).toBe('tracked.txt')
+
+  // Stage a modified file and a new file alongside unstaged & untracked changes
+  writeFileSync(join(dir, 'staged-mod.txt'), 'v1\n', 'utf-8')
+  git(dir, 'add', 'staged-mod.txt')
+  git(dir, 'commit', '-m', 'add staged-mod')
+  writeFileSync(join(dir, 'staged-mod.txt'), 'v2\n', 'utf-8')
+  git(dir, 'add', 'staged-mod.txt')
+  writeFileSync(join(dir, 'staged-new.txt'), 'hello staged\n', 'utf-8')
+  git(dir, 'add', 'staged-new.txt')
+
+  const mixed = collectGitRepoDiff(dir)
+  expect(mixed).not.toBeNull()
+  expect(mixed!.sections.map((s) => s.stage)).toEqual(['staged', 'unstaged', 'untracked'])
+
+  const stagedOnly = collectGitRepoDiff(dir, { staged: true })
+  expect(stagedOnly).not.toBeNull()
+  expect(stagedOnly!.sections.map((s) => s.stage)).toEqual(['staged'])
+  const stagedFiles = parseUnifiedDiff(stagedOnly!.sections[0].content)
+  expect(stagedFiles.map((f) => [f.displayPath, f.status]).sort()).toEqual([
+    ['staged-mod.txt', 'modified'],
+    ['staged-new.txt', 'added'],
+  ])
 })

@@ -3470,6 +3470,8 @@ video.media-lightbox-media {
   --diff-del-bg: rgba(248, 81, 73, 0.16);
   --diff-del-word: rgba(248, 81, 73, 0.38);
   --diff-del-fg: #f85149;
+  --diff-mod-fg: #d29922;
+  --diff-mod-bg: rgba(210, 153, 34, 0.16);
   --diff-empty-bg: rgba(128, 128, 128, 0.08);
   --diff-conflict-bg: rgba(210, 153, 34, 0.14);
 }
@@ -3481,6 +3483,8 @@ video.media-lightbox-media {
   --diff-del-bg: rgba(207, 34, 46, 0.11);
   --diff-del-word: rgba(207, 34, 46, 0.28);
   --diff-del-fg: #cf222e;
+  --diff-mod-fg: #9a6700;
+  --diff-mod-bg: rgba(154, 103, 0, 0.12);
   --diff-empty-bg: rgba(0, 0, 0, 0.04);
   --diff-conflict-bg: rgba(154, 103, 0, 0.12);
 }
@@ -3706,9 +3710,21 @@ video.media-lightbox-media {
 }
 .diff-status-badge.is-added { color: var(--diff-add-fg); background: var(--diff-add-bg); }
 .diff-status-badge.is-deleted { color: var(--diff-del-fg); background: var(--diff-del-bg); }
-.diff-status-badge.is-modified { color: var(--accent); background: var(--accent-soft); }
+.diff-status-badge.is-modified { color: var(--diff-mod-fg); background: var(--diff-mod-bg); }
 .diff-status-badge.is-renamed { color: var(--link); background: color-mix(in srgb, var(--link) 16%, transparent); }
 .diff-status-badge.is-conflict { color: var(--diff-del-fg); background: var(--diff-conflict-bg); }
+.diff-status-badge.is-staged { color: var(--diff-add-fg); background: var(--diff-add-bg); }
+.diff-status-badge.is-unstaged { color: var(--diff-del-fg); background: var(--diff-del-bg); }
+
+.diff-file-group-label {
+  padding: 6px 8px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.diff-file-group-label.is-staged { color: var(--diff-add-fg); }
+.diff-file-group-label.is-unstaged { color: var(--diff-del-fg); }
 
 .diff-file-item-name {
   flex: 1;

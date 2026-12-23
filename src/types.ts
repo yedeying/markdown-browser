@@ -1,3 +1,5 @@
+import type { DiffPatchSection } from './shared/diff/types.js'
+
 export interface FileNode {
   name: string
   type: 'file' | 'folder'
@@ -79,6 +81,7 @@ export interface DiffServerConfig {
   outputPath?: string
   patchPath?: string
   patchContent?: string
+  patchSections?: DiffPatchSection[]
   patchTitle?: string
   labelLeft?: string
   labelRight?: string

@@ -262,6 +262,7 @@ async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Prom
         diffConfig = {
           kind: 'patch',
           patchContent: res.patchContent,
+          patchSections: res.sections,
           patchTitle: `Git Diff: ${res.repoName}${staged ? ' (staged)' : ''}`,
           openBrowser,
         }
@@ -300,6 +301,7 @@ async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Prom
       diffConfig = {
         kind: 'patch',
         patchContent: res.patchContent,
+        patchSections: res.sections,
         patchTitle: `Git Diff: ${res.repoName}${staged ? ' (staged)' : ''}`,
         openBrowser,
       }
