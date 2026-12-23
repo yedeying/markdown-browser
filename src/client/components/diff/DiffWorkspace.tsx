@@ -268,6 +268,25 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
   const activeHunkIndex = effectiveActiveHunkId ? activeHunkIds.indexOf(effectiveActiveHunkId) : -1
 
   const containerRef = useRef<HTMLDivElement>(null)
+  const mainPaneRef = useRef<HTMLDivElement>(null)
+
+  const selectPatchFile = useCallback((id: string) => {
+    setActivePatchFileId(id)
+    setActiveHunkId(null)
+    if (mainPaneRef.current) {
+      mainPaneRef.current.scrollTop = 0
+    }
+  }, [])
+
+  const stepFile = useCallback((delta: 1 | -1): boolean => {
+    if (kind !== 'patch' || patchFiles.length <= 1) return false
+    const curIdx = activePatchFile ? patchFiles.findIndex((f) => f.id === activePatchFile.id) : 0
+    const safeIdx = curIdx === -1 ? 0 : curIdx
+    const nextIdx = (safeIdx + delta + patchFiles.length) % patchFiles.length
+    selectPatchFile(patchFiles[nextIdx].id)
+    return true
+  }, [kind, patchFiles, activePatchFile, selectPatchFile])
+
   const scrollToHunk = useCallback((id: string) => {
     setActiveHunkId(id)
     requestAnimationFrame(() => {
@@ -431,6 +450,8 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
   mergeActiveRef.current = mergeActiveByDirection
   const stepHunkRef = useRef(stepHunk)
   stepHunkRef.current = stepHunk
+  const stepFileRef = useRef(stepFile)
+  stepFileRef.current = stepFile
   const undoRef = useRef(handleUndo)
   undoRef.current = handleUndo
   const redoRef = useRef(handleRedo)
@@ -482,6 +503,13 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
         e.preventDefault()
         e.stopPropagation()
         mergeActiveRef.current('right-to-left')
+        return
+      }
+      if (mod && !e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        if (stepFileRef.current(e.key === 'ArrowDown' ? 1 : -1)) {
+          e.preventDefault()
+          e.stopPropagation()
+        }
         return
       }
 
@@ -798,14 +826,11 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
           <DiffFileList
             items={patchItems}
             activeId={activePatchFile?.id ?? null}
-            onSelect={(id) => {
-              setActivePatchFileId(id)
-              setActiveHunkId(null)
-            }}
+            onSelect={selectPatchFile}
           />
         )}
 
-        <div class="diff-main-pane">
+        <div class="diff-main-pane" ref={mainPaneRef}>
           {kind === 'file-2way' && (
             <DiffTwoWayView
               mode={viewMode}
@@ -833,15 +858,24 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
                 blocks={activePatchFile.blocks}
                 activeHunkId={effectiveActiveHunkId}
                 lang={lang}
-                leftLabel={activePatchFile.oldPath || '/dev/null'}
-                rightLabel={activePatchFile.newPath || '/dev/null'}
+                leftLabel={activePatchFile.status === 'added' ? '（新文件）' : (activePatchFile.oldPath || '/dev/null')}
+                rightLabel={activePatchFile.status === 'deleted' ? '（已删除）' : (activePatchFile.newPath || '/dev/null')}
                 leftWritable={false}
                 rightWritable={false}
                 theme={theme}
                 editingSide={null}
                 onSelectHunk={setActiveHunkId}
                 isBinary={activePatchFile.isBinary}
-                headerNote={activePatchFile.status === 'renamed' ? `重命名：${activePatchFile.oldPath} → ${activePatchFile.newPath}` : undefined}
+                fileStatus={activePatchFile.status}
+                headerNote={
+                  activePatchFile.status === 'renamed'
+                    ? `重命名：${activePatchFile.oldPath} → ${activePatchFile.newPath}`
+                    : activePatchFile.status === 'added'
+                      ? `新增文件：${activePatchFile.displayPath}`
+                      : activePatchFile.status === 'deleted'
+                        ? `已删除文件：${activePatchFile.displayPath}`
+                        : undefined
+                }
               />
             ) : (
               <div class="diff-empty-state">补丁文件为空或格式无法识别</div>
@@ -883,6 +917,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
         <span>⌘→ 左→右 / 采纳左侧</span>
         <span>⌘← 右→左 / 采纳右侧</span>
         <span>J / K 切换差异块</span>
+        {kind === 'patch' && patchFiles.length > 1 && <span>⌘↑ / ⌘↓ 切换文件</span>}
         <span>⌘Z 撤销 · ⌘S 保存</span>
         <span class="diff-status-hint">编辑态下 ⌘←/→ 保留行首尾跳转（Alt+⌘←/→ 仍可 Merge，Esc 返回）</span>
       </div>

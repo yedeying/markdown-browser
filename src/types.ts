@@ -78,6 +78,8 @@ export interface DiffServerConfig {
   basePath?: string
   outputPath?: string
   patchPath?: string
+  patchContent?: string
+  patchTitle?: string
   labelLeft?: string
   labelRight?: string
   labelBase?: string

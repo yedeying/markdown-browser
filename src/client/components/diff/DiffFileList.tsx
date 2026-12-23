@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'preact/hooks'
 import type { FunctionalComponent } from 'preact'
 import type { DiffSessionItem } from '../../../shared/diff/types.js'
 
@@ -16,11 +17,21 @@ interface Props {
 }
 
 const DiffFileList: FunctionalComponent<Props> = ({ items, activeId, onSelect }) => {
+  const listRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!activeId) return
+    const el = listRef.current?.querySelector('.diff-file-item.active') as HTMLElement | null
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' })
+    }
+  }, [activeId])
+
   if (items.length <= 1) return null
   return (
     <aside class="diff-file-list" data-testid="diff-file-list" aria-label="变更文件列表">
       <div class="diff-file-list-header">变更文件（{items.length}）</div>
-      <div class="diff-file-list-body">
+      <div class="diff-file-list-body" ref={listRef}>
         {items.map((item) => {
           const badge = STATUS_BADGE[item.status]
           const active = item.id === activeId

@@ -182,7 +182,7 @@ export function createDiffRouter(
       diffConfig.kind === 'file-3way'
         ? `Merge: ${diffConfig.labelOutput || basename(diffConfig.outputPath || 'merged')}`
         : diffConfig.kind === 'patch'
-          ? `Patch: ${basename(diffConfig.patchPath || 'patch.diff')}`
+          ? (diffConfig.patchTitle || `Patch: ${basename(diffConfig.patchPath || 'patch.diff')}`)
           : diffConfig.kind === 'conflict-file'
             ? `Conflict: ${basename(diffConfig.outputPath || diffConfig.leftPath || 'conflict')}`
             : `Diff: ${diffConfig.labelLeft || basename(diffConfig.leftPath || '')} ↔ ${diffConfig.labelRight || basename(diffConfig.rightPath || '')}`
@@ -208,7 +208,10 @@ export function createDiffRouter(
 
     if (diffConfig.kind === 'patch') {
       const patchAbs = diffConfig.patchPath ? resolve(diffConfig.patchPath) : ''
-      const patchContent = patchAbs && existsSync(patchAbs) ? readFileSync(patchAbs, 'utf-8') : ''
+      const patchContent =
+        diffConfig.patchContent !== undefined
+          ? diffConfig.patchContent
+          : (patchAbs && existsSync(patchAbs) ? readFileSync(patchAbs, 'utf-8') : '')
       return { kind: 'patch', title, items: [], patchContent }
     }
 
@@ -242,6 +245,8 @@ export function createDiffRouter(
 
   app.get('/healthz', (c) => c.json({ ok: true }))
   app.use('/api/*', sameOriginWriteGuard)
+
+  app.get('/api/plugins', (c) => c.json({ plugins: [] }))
 
   app.get('/api/diff/session', (c) => {
     return c.json(buildSessionPayload())

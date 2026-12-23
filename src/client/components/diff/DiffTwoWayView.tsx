@@ -6,6 +6,7 @@ import type {
   ConflictSegment,
   DiffBlock,
   DiffHunk,
+  DiffItemStatus,
   DiffLineRow,
   MergeDirection,
 } from '../../../shared/diff/types.js'
@@ -30,6 +31,7 @@ export interface TwoWayViewProps {
   onSelectHunk: (hunkId: string) => void
   onMergeHunk?: (hunk: DiffHunk, direction: MergeDirection) => void
   isBinary?: boolean
+  fileStatus?: DiffItemStatus
   headerNote?: string
 }
 
@@ -50,6 +52,7 @@ const DiffTwoWayView: FunctionalComponent<TwoWayViewProps> = ({
   onSelectHunk,
   onMergeHunk,
   isBinary,
+  fileStatus,
   headerNote,
 }) => {
   const [expandedCtx, setExpandedCtx] = useState<Set<string>>(() => new Set())
@@ -95,6 +98,30 @@ const DiffTwoWayView: FunctionalComponent<TwoWayViewProps> = ({
   }
 
   if (blocks.length === 0 || !blocks.some((b) => b.type === 'hunk')) {
+    if (fileStatus === 'added') {
+      return (
+        <div class="diff-empty-state" data-testid="diff-empty-new-file">
+          <Icon name="file" size={28} aria-hidden="true" />
+          <div>新增空文件</div>
+        </div>
+      )
+    }
+    if (fileStatus === 'deleted') {
+      return (
+        <div class="diff-empty-state" data-testid="diff-empty-deleted-file">
+          <Icon name="file" size={28} aria-hidden="true" />
+          <div>删除空文件</div>
+        </div>
+      )
+    }
+    if (fileStatus === 'renamed') {
+      return (
+        <div class="diff-empty-state" data-testid="diff-empty-renamed-file">
+          <Icon name="file" size={28} aria-hidden="true" />
+          <div>文件重命名（内容无变化）</div>
+        </div>
+      )
+    }
     return (
       <div class="diff-empty-state" data-testid="diff-no-changes">
         <Icon name="check" size={28} aria-hidden="true" />

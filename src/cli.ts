@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { startServer } from './server/index.js'
 import { readStartupConfig, resolveStartupMode } from './server/startup-mode.js'
 import { buildGitToolCommands } from './server/routes/diff.js'
+import { collectGitRepoDiff } from './server/git-diff.js'
 import { hasConflictMarkers } from './shared/diff/conflictParser.js'
 import type { DiffServerConfig, MountConfig } from './types.js'
 
@@ -17,6 +18,8 @@ Markdown Browser
 用法:
   vmd <文件或目录>                       预览单文件或目录
   vmd --workspace <工作区目录>           多挂载模式（从 <workspace>/.vmd-config.json 加载配置）
+  vmd diff [git目录]                     查看 Git 工作区 diff（默认包含未跟踪新文件）
+  vmd diff -                             从 stdin 读取 unified diff / git diff
   vmd diff <left> <right>                双文件对比（自动打开浏览器，支持 Merge & 撤销/保存）
   vmd diff <file.diff|conflict>          预览 .diff/.patch 或解决单文件冲突标记
   vmd diff --merge --base <B> --local <L> --remote <R> --output <M>
@@ -32,6 +35,9 @@ Markdown Browser
   --mount <alias>:<name>:<subpath>      追加挂载点（可多次使用），仅 --workspace 模式有效
   --plugins <dir>                       外部插件目录（也可用 VMD_PLUGINS_DIR 环境变量）
   --no-open                             diff / merge 模式不自动打开浏览器
+  --git                                 显式使用当前目录 Git diff
+  --staged, --cached                    查看已暂存（staged）的 Git diff
+  --no-untracked                        Git diff 不包含未跟踪的新文件
 
 示例:
   vmd README.md
@@ -138,6 +144,9 @@ async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Prom
   let setupGlobal = false
   let mergeMode = isMergeAlias
   let openBrowser = true
+  let gitMode = false
+  let staged = false
+  let noUntracked = false
   let port = 0
   let basePath: string | undefined
   let localPath: string | undefined
@@ -153,6 +162,9 @@ async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Prom
     else if (a === '--global') setupGlobal = true
     else if (a === '--merge') mergeMode = true
     else if (a === '--no-open') openBrowser = false
+    else if (a === '--git') gitMode = true
+    else if (a === '--staged' || a === '--cached') staged = true
+    else if (a === '--no-untracked') noUntracked = true
     else if (a === '-p' || a === '--port') port = parseInt(subArgs[++i] ?? '0') || 0
     else if (a === '--base') basePath = subArgs[++i]
     else if (a === '--local' || a === '--left') localPath = subArgs[++i]
@@ -161,6 +173,14 @@ async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Prom
     else if (a === '--label-left') labelLeft = subArgs[++i]
     else if (a === '--label-right') labelRight = subArgs[++i]
     else positional.push(a)
+  }
+
+  const readStdinText = (): string => {
+    try {
+      return readFileSync(0, 'utf-8')
+    } catch {
+      return ''
+    }
   }
 
   if (setupGit) {
@@ -219,26 +239,71 @@ async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Prom
       openBrowser,
     }
   } else if (positional.length === 1) {
-    const target = resolve(positional[0])
-    if (!existsSync(target) || !statSync(target).isFile()) {
-      console.error(`\x1b[31m错误: 文件不存在: ${positional[0]}\x1b[0m`)
-      return 1
-    }
-    const lower = target.toLowerCase()
-    if (lower.endsWith('.diff') || lower.endsWith('.patch')) {
-      diffConfig = { kind: 'patch', patchPath: target, openBrowser }
+    if (positional[0] === '-') {
+      const patchContent = readStdinText()
+      diffConfig = { kind: 'patch', patchContent, patchTitle: 'Patch: stdin', openBrowser }
     } else {
-      const content = readFileSync(target, 'utf-8')
-      if (hasConflictMarkers(content)) {
-        diffConfig = { kind: 'conflict-file', outputPath: target, openBrowser }
+      const target = resolve(positional[0])
+      if (!existsSync(target)) {
+        console.error(`\x1b[31m错误: 路径不存在: ${positional[0]}\x1b[0m`)
+        return 1
+      }
+      const st = statSync(target)
+      if (st.isDirectory()) {
+        const res = collectGitRepoDiff(target, { staged, includeUntracked: !noUntracked })
+        if (!res) {
+          console.error(`\x1b[31m错误: 目录不是 Git 仓库: ${positional[0]}\x1b[0m`)
+          return 1
+        }
+        if (!res.patchContent.trim()) {
+          console.log('工作区暂无变更')
+          return 0
+        }
+        diffConfig = {
+          kind: 'patch',
+          patchContent: res.patchContent,
+          patchTitle: `Git Diff: ${res.repoName}${staged ? ' (staged)' : ''}`,
+          openBrowser,
+        }
+      } else if (st.isFile()) {
+        const lower = target.toLowerCase()
+        if (lower.endsWith('.diff') || lower.endsWith('.patch')) {
+          diffConfig = { kind: 'patch', patchPath: target, openBrowser }
+        } else {
+          const content = readFileSync(target, 'utf-8')
+          if (hasConflictMarkers(content)) {
+            diffConfig = { kind: 'conflict-file', outputPath: target, openBrowser }
+          } else {
+            console.error('\x1b[31m错误: 请提供两个文件进行对比，或传入 Git 目录 / .diff/.patch / 含冲突标记的文件\x1b[0m')
+            return 1
+          }
+        }
       } else {
-        console.error('\x1b[31m错误: 请提供两个文件进行对比，或传入 .diff/.patch / 含冲突标记的文件\x1b[0m')
+        console.error(`\x1b[31m错误: 不支持的路径类型: ${positional[0]}\x1b[0m`)
         return 1
       }
     }
   } else {
-    console.error('\x1b[31m错误: vmd diff 需要至少 1 个参数（或使用 --setup-git）\x1b[0m')
-    return 1
+    if (!gitMode && !process.stdin.isTTY) {
+      const patchContent = readStdinText()
+      diffConfig = { kind: 'patch', patchContent, patchTitle: 'Patch: stdin', openBrowser }
+    } else {
+      const res = collectGitRepoDiff(process.cwd(), { staged, includeUntracked: !noUntracked })
+      if (!res) {
+        console.error('\x1b[31m错误: 当前目录不是 Git 仓库（请传入文件/目录参数或使用 --setup-git）\x1b[0m')
+        return 1
+      }
+      if (!res.patchContent.trim()) {
+        console.log('工作区暂无变更')
+        return 0
+      }
+      diffConfig = {
+        kind: 'patch',
+        patchContent: res.patchContent,
+        patchTitle: `Git Diff: ${res.repoName}${staged ? ' (staged)' : ''}`,
+        openBrowser,
+      }
+    }
   }
 
   const exitCode = await startServer({

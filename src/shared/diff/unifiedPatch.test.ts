@@ -45,9 +45,36 @@ test('parseUnifiedDiff parses multi-file git diff including rename, add, delete,
   expect(files[1].newPath).toBe('new.md')
 
   expect(files[2].status).toBe('added')
+  expect(files[2].oldPath).toBe('/dev/null')
   expect(files[2].addedLines).toBe(2)
 
   expect(files[3].isBinary).toBe(true)
+})
+
+test('parseUnifiedDiff sets /dev/null sides for new/deleted file modes and handles empty new file', () => {
+  const sample = [
+    'diff --git a/empty-new.md b/empty-new.md',
+    'new file mode 100644',
+    'diff --git a/gone.ts b/gone.ts',
+    'deleted file mode 100644',
+    '--- a/gone.ts',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-bye',
+  ].join('\n')
+
+  const files = parseUnifiedDiff(sample)
+  expect(files).toHaveLength(2)
+
+  expect(files[0].displayPath).toBe('empty-new.md')
+  expect(files[0].status).toBe('added')
+  expect(files[0].oldPath).toBe('/dev/null')
+  expect(files[0].hunks).toHaveLength(0)
+
+  expect(files[1].displayPath).toBe('gone.ts')
+  expect(files[1].status).toBe('deleted')
+  expect(files[1].newPath).toBe('/dev/null')
+  expect(files[1].removedLines).toBe(1)
 })
 
 test('parseUnifiedDiff parses plain diff -u header', () => {

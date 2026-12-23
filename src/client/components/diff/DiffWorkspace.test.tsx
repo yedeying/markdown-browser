@@ -153,4 +153,43 @@ test('patch mode renders multi-file list and switches between files', async () =
 
   await act(async () => { (fileItems[1] as HTMLButtonElement).click() })
   expect(container.querySelector('.diff-col-label')?.textContent).toBe('two.ts')
+
+  // Cmd+ArrowDown wraps to first file
+  await act(async () => {
+    dom.dispatchEvent(new dom.KeyboardEvent('keydown', {
+      key: 'ArrowDown',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    }) as unknown as Event)
+  })
+  expect(container.querySelector('.diff-col-label')?.textContent).toBe('one.ts')
+
+  // Cmd+ArrowUp wraps back to last file
+  await act(async () => {
+    dom.dispatchEvent(new dom.KeyboardEvent('keydown', {
+      key: 'ArrowUp',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    }) as unknown as Event)
+  })
+  expect(container.querySelector('.diff-col-label')?.textContent).toBe('two.ts')
+})
+
+test('patch mode renders empty new file state clearly', async () => {
+  const patch = [
+    'diff --git a/empty.txt b/empty.txt',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/empty.txt',
+  ].join('\n')
+
+  await act(async () => render(h(DiffWorkspace, {
+    kind: 'patch',
+    patchContent: patch,
+    theme: 'dark',
+  }), container))
+
+  expect(container.querySelector('[data-testid="diff-empty-new-file"]')?.textContent).toContain('新增空文件')
 })

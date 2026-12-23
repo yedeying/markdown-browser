@@ -150,8 +150,10 @@ export function parseUnifiedDiff(raw: string): DiffFilePatch[] {
         const cur = lines[i]
         if (cur.startsWith('new file mode ')) {
           status = 'added'
+          oldPath = '/dev/null'
         } else if (cur.startsWith('deleted file mode ')) {
           status = 'deleted'
+          newPath = '/dev/null'
         } else if (cur.startsWith('rename from ')) {
           status = 'renamed'
           oldPath = cur.slice('rename from '.length).trim()
@@ -162,12 +164,20 @@ export function parseUnifiedDiff(raw: string): DiffFilePatch[] {
           isBinary = true
         } else if (cur.startsWith('--- ')) {
           const p = stripDiffPrefix(cur.slice(4).split('\t')[0])
-          if (p === '/dev/null') status = 'added'
-          else oldPath = p
+          if (p === '/dev/null') {
+            status = 'added'
+            oldPath = '/dev/null'
+          } else {
+            oldPath = p
+          }
         } else if (cur.startsWith('+++ ')) {
           const p = stripDiffPrefix(cur.slice(4).split('\t')[0])
-          if (p === '/dev/null') status = 'deleted'
-          else newPath = p
+          if (p === '/dev/null') {
+            status = 'deleted'
+            newPath = '/dev/null'
+          } else {
+            newPath = p
+          }
         } else {
           bodyLines.push(cur)
         }
