@@ -136,7 +136,7 @@ function shellQuote(arg: string): string {
  */
 export function buildGitToolCommands(vmdExec: string, global = false): GitToolCommand[] {
   const scope = global ? ['--global'] : ['--local']
-  const diffCmd = `${shellQuote(vmdExec)} diff "$LOCAL" "$REMOTE"`
+  const diffCmd = `${shellQuote(vmdExec)} diff --partial-changeset --relative-path "$MERGED" "$LOCAL" "$REMOTE"`
   const mergeCmd = `${shellQuote(vmdExec)} merge "$BASE" "$LOCAL" "$REMOTE" "$MERGED"`
   return [
     { args: ['config', ...scope, 'diff.tool', 'vmd'] },
@@ -158,6 +158,7 @@ export function createDiffRouter(
 
   // 严格白名单：只允许读写启动时显式注册的文件路径
   const registeredSides = new Map<'left' | 'right' | 'output', { absPath: string; writable: boolean }>()
+  const registeredMultiSides = new Map<string, { absPath: string; writable: boolean }>()
 
   const registerSide = (side: 'left' | 'right' | 'output', rawPath: string | undefined, isOutput = false) => {
     if (!rawPath || rawPath === '/dev/null') return
@@ -171,6 +172,23 @@ export function createDiffRouter(
   if (diffConfig.kind === 'file-2way') {
     registerSide('left', diffConfig.leftPath, false)
     registerSide('right', diffConfig.rightPath, false)
+  } else if (diffConfig.kind === 'multi-2way') {
+    for (const f of diffConfig.multiFiles || []) {
+      if (f.left.path && f.left.path !== '/dev/null') {
+        const abs = resolve(f.left.path)
+        registeredMultiSides.set(`${f.id}:left`, {
+          absPath: abs,
+          writable: Boolean(f.left.writable) && !isLikelyReadOnlyPath(abs, false),
+        })
+      }
+      if (f.right.path && f.right.path !== '/dev/null') {
+        const abs = resolve(f.right.path)
+        registeredMultiSides.set(`${f.id}:right`, {
+          absPath: abs,
+          writable: Boolean(f.right.writable) && !isLikelyReadOnlyPath(abs, false),
+        })
+      }
+    }
   } else if (diffConfig.kind === 'file-3way') {
     registerSide('output', diffConfig.outputPath, true)
   } else if (diffConfig.kind === 'conflict-file') {
@@ -179,13 +197,31 @@ export function createDiffRouter(
 
   const buildSessionPayload = (): DiffSessionPayload => {
     const title =
-      diffConfig.kind === 'file-3way'
+      diffConfig.title ||
+      (diffConfig.kind === 'file-3way'
         ? `Merge: ${diffConfig.labelOutput || basename(diffConfig.outputPath || 'merged')}`
         : diffConfig.kind === 'patch'
           ? (diffConfig.patchTitle || `Patch: ${basename(diffConfig.patchPath || 'patch.diff')}`)
-          : diffConfig.kind === 'conflict-file'
-            ? `Conflict: ${basename(diffConfig.outputPath || diffConfig.leftPath || 'conflict')}`
-            : `Diff: ${diffConfig.labelLeft || basename(diffConfig.leftPath || '')} ↔ ${diffConfig.labelRight || basename(diffConfig.rightPath || '')}`
+          : diffConfig.kind === 'multi-2way'
+            ? `Git Diff (${(diffConfig.multiFiles || []).length} 个文件)`
+            : diffConfig.kind === 'conflict-file'
+              ? `Conflict: ${basename(diffConfig.outputPath || diffConfig.leftPath || 'conflict')}`
+              : `Diff: ${diffConfig.labelLeft || basename(diffConfig.leftPath || '')} ↔ ${diffConfig.labelRight || basename(diffConfig.rightPath || '')}`)
+
+    if (diffConfig.kind === 'multi-2way') {
+      const multiFiles = diffConfig.multiFiles || []
+      const items: DiffSessionItem[] = multiFiles.map((f) => ({
+        id: f.id,
+        label: f.label,
+        status: f.status,
+        stage: f.stage,
+        addedLines: 0,
+        removedLines: 0,
+        leftPath: f.left.path,
+        rightPath: f.right.path,
+      }))
+      return { kind: 'multi-2way', title, items, multiFiles }
+    }
 
     if (diffConfig.kind === 'file-3way') {
       const base = readSidePayload(diffConfig.basePath, diffConfig.labelBase || 'BASE', false)
@@ -260,14 +296,21 @@ export function createDiffRouter(
 
   app.post('/api/diff/save', async (c) => {
     try {
-      const body = await c.req.json() as { side?: 'left' | 'right' | 'output'; content?: unknown }
+      const body = await c.req.json() as {
+        side?: 'left' | 'right' | 'output'
+        fileId?: string
+        content?: unknown
+      }
       const side = body.side
       if (!side || typeof body.content !== 'string') {
         return c.json({ ok: false, error: '无效的保存参数' }, 400)
       }
-      const target = registeredSides.get(side)
+      const target =
+        diffConfig.kind === 'multi-2way' && body.fileId
+          ? registeredMultiSides.get(`${body.fileId}:${side}`)
+          : registeredSides.get(side)
       if (!target) {
-        return c.json({ ok: false, error: `未知的保存目标: ${side}` }, 404)
+        return c.json({ ok: false, error: `未知的保存目标: ${body.fileId ? `${body.fileId}:` : ''}${side}` }, 404)
       }
       if (!target.writable) {
         return c.json({ ok: false, error: '该侧为只读或临时文件，禁止写回' }, 403)

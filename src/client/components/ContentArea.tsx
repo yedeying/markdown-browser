@@ -20,6 +20,7 @@ import { stickyScrollToEnd } from '../utils/scrollPin.js'
 import { findNodeByPath } from '../utils/treeNode.js'
 import { getMdDraft, setMdDraft, clearMdDraft } from '../utils/mdDraft.js'
 import { hasConflictMarkers } from '../../shared/diff/conflictParser.js'
+import type { DiffFilePatch } from '../../shared/diff/types.js'
 import DiffWorkspace from './diff/DiffWorkspace.js'
 import { useDelayedFlag } from '../hooks/useDelayedFlag.js'
 import { mediaPlaylistForPath } from '../utils/galleryMedia.js'
@@ -244,6 +245,15 @@ const ContentArea: FunctionalComponent<Props> = ({
 
   const isSplitEditable = !!activePlugin?.supportsSplitEdit
   const hasCustomPreview = !!activePlugin?.renderMain && !activePlugin.editorOnly
+  const diffTotalStats = useMemo(() => {
+    if (activePlugin?.id !== 'builtin.diff' || !Array.isArray(resolvedFile?.parsed)) return null
+    const files = resolvedFile!.parsed as DiffFilePatch[]
+    return {
+      added: files.reduce((s, f) => s + f.addedLines, 0),
+      removed: files.reduce((s, f) => s + f.removedLines, 0),
+      files: files.length,
+    }
+  }, [activePlugin?.id, resolvedFile?.parsed])
 
   // 默认视图由命中插件同步决定，避免切换时闪烁
   const defaultViewMode: ViewMode =
@@ -1205,12 +1215,13 @@ const ContentArea: FunctionalComponent<Props> = ({
           />
         )
         : null
+      const isFullBleedPlugin = activePlugin?.id === 'builtin.diff'
       const enableWidthDrag = activePlugin?.id === 'builtin.markdown' && contentReady && previewContent !== null && previewContent !== ''
       return (
         <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
           <div
             ref={contentBodyRef}
-            class="content-body"
+            class={isFullBleedPlugin ? 'content-body content-body-fullbleed' : 'content-body'}
             style={{ flex: 1 }}
           >
             {enableWidthDrag ? (
@@ -1317,6 +1328,16 @@ const ContentArea: FunctionalComponent<Props> = ({
                 )}
                 <span class="current-file-title">{displayName}</span>
               </span>
+              {!isFolderView && diffTotalStats && (
+                <span
+                  class="diff-total-stats"
+                  data-testid="diff-total-stats"
+                  title={`共 ${diffTotalStats.files} 个文件变更`}
+                >
+                  <span class="diff-stat-add">+{diffTotalStats.added}</span>
+                  <span class="diff-stat-del">-{diffTotalStats.removed}</span>
+                </span>
+              )}
               {!isFolderView && watchConnected !== undefined && (
                 <span
                   class={`watch-indicator ${watchConnected ? '' : 'disconnected'}`}

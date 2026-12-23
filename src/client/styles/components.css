@@ -3518,6 +3518,14 @@ video.media-lightbox-media {
   flex-shrink: 0;
 }
 
+.cli-diff-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
 .cli-diff-title {
   font-size: 13px;
   font-weight: 600;
@@ -3525,6 +3533,20 @@ video.media-lightbox-media {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.diff-total-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: 'JetBrains Mono', monospace;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--th-bg);
+  border: 1px solid var(--border);
 }
 
 .cli-diff-done {
@@ -4166,6 +4188,10 @@ video.media-lightbox-media {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+.col-preview-plugin:has(> .col-preview-diff) {
   overflow: hidden;
 }
 

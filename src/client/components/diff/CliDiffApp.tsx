@@ -1,6 +1,8 @@
-import { useEffect, useState, useCallback } from 'preact/hooks'
+import { useEffect, useState, useCallback, useMemo } from 'preact/hooks'
 import type { FunctionalComponent } from 'preact'
 import type { DiffSessionPayload } from '../../../shared/diff/types.js'
+import { parseUnifiedDiff } from '../../../shared/diff/unifiedPatch.js'
+import { computeLineDiff } from '../../../shared/diff/lineDiff.js'
 import ThemeToggle from '../ThemeToggle.js'
 import DiffWorkspace from './DiffWorkspace.js'
 
@@ -26,18 +28,50 @@ const CliDiffApp: FunctionalComponent<Props> = ({ theme, onThemeToggle }) => {
     })()
   }, [])
 
-  const handleSave = useCallback(async (side: 'left' | 'right' | 'output', content: string): Promise<boolean> => {
+  const handleSave = useCallback(async (side: 'left' | 'right' | 'output', content: string, fileId?: string): Promise<boolean> => {
     try {
       const res = await fetch('/api/diff/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ side, content }),
+        body: JSON.stringify({ side, content, fileId }),
       })
       return res.ok
     } catch {
       return false
     }
   }, [])
+
+  const totalStats = useMemo<{ added: number; removed: number; files: number } | null>(() => {
+    if (!session) return null
+    if (session.kind === 'patch') {
+      const files =
+        session.patchSections && session.patchSections.length > 0
+          ? session.patchSections.flatMap((s) => parseUnifiedDiff(s.content))
+          : parseUnifiedDiff(session.patchContent || '')
+      return {
+        added: files.reduce((s, f) => s + f.addedLines, 0),
+        removed: files.reduce((s, f) => s + f.removedLines, 0),
+        files: files.length,
+      }
+    }
+    if (session.kind === 'multi-2way') {
+      const files = session.multiFiles || []
+      let added = 0
+      let removed = 0
+      for (const f of files) {
+        if (f.isBinary) continue
+        const res = computeLineDiff(f.left.content, f.right.content)
+        added += res.stats.added
+        removed += res.stats.removed
+      }
+      return { added, removed, files: files.length }
+    }
+    if (session.kind === 'file-2way' && session.left && session.right) {
+      const res = computeLineDiff(session.left.content, session.right.content)
+      return { added: res.stats.added, removed: res.stats.removed, files: 1 }
+    }
+    return null
+  }, [session])
 
   const handleFinish = useCallback(async (action: 'done' | 'cancel', resolved: boolean) => {
     try {
@@ -75,7 +109,19 @@ const CliDiffApp: FunctionalComponent<Props> = ({ theme, onThemeToggle }) => {
   return (
     <div class="cli-diff-shell">
       <div class="cli-diff-header">
-        <span class="cli-diff-title">{session.title}</span>
+        <div class="cli-diff-title-group">
+          <span class="cli-diff-title">{session.title}</span>
+          {totalStats && (
+            <span
+              class="diff-total-stats"
+              data-testid="diff-total-stats"
+              title={`共 ${totalStats.files} 个文件变更`}
+            >
+              <span class="diff-stat-add">+{totalStats.added}</span>
+              <span class="diff-stat-del">-{totalStats.removed}</span>
+            </span>
+          )}
+        </div>
         <ThemeToggle theme={theme} onToggle={onThemeToggle} />
       </div>
       <div class="cli-diff-content">
@@ -89,6 +135,7 @@ const CliDiffApp: FunctionalComponent<Props> = ({ theme, onThemeToggle }) => {
           rightContent={session.right?.content}
           leftWritable={!!session.left?.writable}
           rightWritable={!!session.right?.writable}
+          multiFiles={session.multiFiles}
           baseLabel={session.base?.label}
           baseContent={session.base?.content}
           outputLabel={session.output?.label}

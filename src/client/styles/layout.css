@@ -172,6 +172,13 @@
   scroll-behavior: smooth;
 }
 
+.content-body.content-body-fullbleed {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
 .toc-panel-wrap {
   display: flex;
   flex-shrink: 0;

@@ -1,4 +1,4 @@
-import type { DiffPatchSection } from './shared/diff/types.js'
+import type { DiffMultiFileEntry, DiffPatchSection } from './shared/diff/types.js'
 
 export interface FileNode {
   name: string
@@ -74,11 +74,13 @@ export interface AdminSettings {
 }
 
 export interface DiffServerConfig {
-  kind: 'file-2way' | 'file-3way' | 'patch' | 'conflict-file'
+  kind: 'file-2way' | 'multi-2way' | 'file-3way' | 'patch' | 'conflict-file'
+  title?: string
   leftPath?: string
   rightPath?: string
   basePath?: string
   outputPath?: string
+  multiFiles?: DiffMultiFileEntry[]
   patchPath?: string
   patchContent?: string
   patchSections?: DiffPatchSection[]

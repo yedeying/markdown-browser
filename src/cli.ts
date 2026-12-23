@@ -1,10 +1,15 @@
-import { resolve } from 'path'
+import { resolve, basename } from 'path'
 import { existsSync, readFileSync, statSync } from 'fs'
 import { spawnSync } from 'node:child_process'
 import { startServer } from './server/index.js'
 import { readStartupConfig, resolveStartupMode } from './server/startup-mode.js'
 import { buildGitToolCommands } from './server/routes/diff.js'
 import { collectGitRepoDiff } from './server/git-diff.js'
+import {
+  collectDirPairEntries,
+  collectPartialChangesetEntry,
+  findGitParentGroupKey,
+} from './server/dir-diff.js'
 import { hasConflictMarkers } from './shared/diff/conflictParser.js'
 import type { DiffServerConfig, MountConfig } from './types.js'
 
@@ -147,6 +152,8 @@ async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Prom
   let gitMode = false
   let staged = false
   let noUntracked = false
+  let partialChangeset = false
+  let relativePath: string | undefined
   let port = 0
   let basePath: string | undefined
   let localPath: string | undefined
@@ -165,6 +172,8 @@ async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Prom
     else if (a === '--git') gitMode = true
     else if (a === '--staged' || a === '--cached') staged = true
     else if (a === '--no-untracked') noUntracked = true
+    else if (a === '--partial-changeset') partialChangeset = true
+    else if (a === '--relative-path') relativePath = subArgs[++i]
     else if (a === '-p' || a === '--port') port = parseInt(subArgs[++i] ?? '0') || 0
     else if (a === '--base') basePath = subArgs[++i]
     else if (a === '--local' || a === '--left') localPath = subArgs[++i]
@@ -228,15 +237,60 @@ async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Prom
       openBrowser,
     }
   } else if (positional.length >= 2) {
-    const left = positional[0]
-    const right = positional[1]
-    diffConfig = {
-      kind: 'file-2way',
-      leftPath: left === '/dev/null' ? '/dev/null' : resolve(left),
-      rightPath: right === '/dev/null' ? '/dev/null' : resolve(right),
-      labelLeft,
-      labelRight,
-      openBrowser,
+    const leftRaw = positional[0]
+    const rightRaw = positional[1]
+    const leftAbs = leftRaw === '/dev/null' ? '/dev/null' : resolve(leftRaw)
+    const rightAbs = rightRaw === '/dev/null' ? '/dev/null' : resolve(rightRaw)
+    const bothDirs =
+      leftRaw !== '/dev/null' &&
+      rightRaw !== '/dev/null' &&
+      existsSync(leftAbs) &&
+      existsSync(rightAbs) &&
+      statSync(leftAbs).isDirectory() &&
+      statSync(rightAbs).isDirectory()
+
+    if (bothDirs) {
+      const entries = collectDirPairEntries(leftAbs, rightAbs)
+      if (entries.length === 0) {
+        console.log('两目录内容完全一致')
+        return 0
+      }
+      diffConfig = {
+        kind: 'multi-2way',
+        multiFiles: entries,
+        title: `Diff: ${basename(leftAbs)} ↔ ${basename(rightAbs)}`,
+        openBrowser,
+      }
+    } else if (partialChangeset) {
+      const counter = parseInt(process.env.GIT_DIFF_PATH_COUNTER || '1', 10) || 1
+      const total = parseInt(process.env.GIT_DIFF_PATH_TOTAL || '1', 10) || 1
+      const groupKey = findGitParentGroupKey(process.cwd())
+      const collected = collectPartialChangesetEntry({
+        leftPath: leftRaw,
+        rightPath: rightRaw,
+        relativePath,
+        counter,
+        total,
+        groupKey,
+      })
+      if (!collected.ready) {
+        return 0
+      }
+      diffConfig = {
+        kind: 'multi-2way',
+        multiFiles: collected.entries,
+        title: `Git Difftool (${collected.entries.length} 个文件)`,
+        openBrowser,
+      }
+    } else {
+      diffConfig = {
+        kind: 'file-2way',
+        leftPath: leftAbs,
+        rightPath: rightAbs,
+        labelLeft,
+        labelRight,
+        openBrowser,
+      }
     }
   } else if (positional.length === 1) {
     if (positional[0] === '-') {

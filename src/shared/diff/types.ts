@@ -1,5 +1,6 @@
 export type DiffSessionKind =
   | 'file-2way'
+  | 'multi-2way'
   | 'file-3way'
   | 'patch'
   | 'conflict-file'
@@ -34,6 +35,16 @@ export interface DiffSidePayload {
   exists: boolean
 }
 
+export interface DiffMultiFileEntry {
+  id: string
+  label: string
+  status: DiffItemStatus
+  stage?: DiffGitStage
+  left: DiffSidePayload
+  right: DiffSidePayload
+  isBinary?: boolean
+}
+
 export interface DiffSessionPayload {
   kind: DiffSessionKind
   title: string
@@ -42,6 +53,7 @@ export interface DiffSessionPayload {
   right?: DiffSidePayload
   base?: DiffSidePayload
   output?: DiffSidePayload
+  multiFiles?: DiffMultiFileEntry[]
   patchContent?: string
   patchSections?: DiffPatchSection[]
 }

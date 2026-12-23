@@ -16,6 +16,7 @@ import type {
   ConflictChoice,
   ConflictHunk,
   DiffHunk,
+  DiffMultiFileEntry,
   DiffPatchSection,
   DiffSessionItem,
   DiffSessionKind,
@@ -50,6 +51,8 @@ export interface DiffWorkspaceProps {
   rightContent?: string
   leftWritable?: boolean
   rightWritable?: boolean
+  /** multi-2way (git difftool / 目录对) */
+  multiFiles?: DiffMultiFileEntry[]
   /** 3-way */
   baseLabel?: string
   baseContent?: string
@@ -59,7 +62,7 @@ export interface DiffWorkspaceProps {
   patchContent?: string
   patchSections?: DiffPatchSection[]
   /** 持久化回调（返回 true 表示写盘成功） */
-  onSave?: (side: 'left' | 'right' | 'output', content: string) => Promise<boolean>
+  onSave?: (side: 'left' | 'right' | 'output', content: string, fileId?: string) => Promise<boolean>
   /** Web 双文件模式互换/关闭/选文件 */
   onSwap?: () => void
   onPickFile?: (side: 'left' | 'right') => void
@@ -93,6 +96,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
   outputContent = '',
   leftWritable = false,
   rightWritable = false,
+  multiFiles,
   patchContent = '',
   patchSections,
   onSave,
@@ -190,20 +194,76 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
     }
   }, [kind, baseContent, leftContent, rightContent, outputContent])
 
+  // ── multi-2way 状态（git difftool / 目录对） ──
+  const multiList = useMemo(
+    () => (kind === 'multi-2way' ? (multiFiles ?? []) : []),
+    [kind, multiFiles],
+  )
+  const [activeMultiFileId, setActiveMultiFileId] = useState<string | null>(null)
+  const [multiStateMap, setMultiStateMap] = useState<
+    Record<string, { history: HistoryStack<TwoWaySnapshot>; saved: TwoWaySnapshot }>
+  >({})
+  useEffect(() => {
+    if (kind === 'multi-2way') {
+      const init: Record<string, { history: HistoryStack<TwoWaySnapshot>; saved: TwoWaySnapshot }> = {}
+      for (const f of multiList) {
+        const snap = { left: f.left.content, right: f.right.content }
+        init[f.id] = { history: createHistory(snap), saved: snap }
+      }
+      setMultiStateMap(init)
+      setActiveMultiFileId(multiList[0]?.id ?? null)
+      setEditingSide(null)
+      setSwapped(false)
+    }
+  }, [kind, multiList])
+
+  const activeMultiFile = useMemo(
+    () => (kind === 'multi-2way' ? (multiList.find((f) => f.id === activeMultiFileId) ?? multiList[0] ?? null) : null),
+    [kind, multiList, activeMultiFileId],
+  )
+  const activeMultiState = activeMultiFile ? multiStateMap[activeMultiFile.id] : undefined
+
+  const isTwoWayLike = kind === 'file-2way' || kind === 'multi-2way'
+
   // ── 计算当前显示内容 ──
-  const rawLeft = twoWayHistory.present.left
-  const rawRight = twoWayHistory.present.right
+  const effectiveLeftLabel = kind === 'multi-2way' ? (activeMultiFile?.left.label ?? '') : leftLabel
+  const effectiveRightLabel = kind === 'multi-2way' ? (activeMultiFile?.right.label ?? '') : rightLabel
+  const effectiveLeftWritable = kind === 'multi-2way' ? Boolean(activeMultiFile?.left.writable) : leftWritable
+  const effectiveRightWritable = kind === 'multi-2way' ? Boolean(activeMultiFile?.right.writable) : rightWritable
+
+  const activeHistory = kind === 'multi-2way' ? (activeMultiState?.history ?? twoWayHistory) : twoWayHistory
+  const activeSaved = kind === 'multi-2way' ? (activeMultiState?.saved ?? savedTwoWay) : savedTwoWay
+
+  const rawLeft = activeHistory.present.left
+  const rawRight = activeHistory.present.right
   const dispLeftText = swapped ? rawRight : rawLeft
   const dispRightText = swapped ? rawLeft : rawRight
-  const dispLeftLabel = swapped ? rightLabel : leftLabel
-  const dispRightLabel = swapped ? leftLabel : rightLabel
-  const dispLeftWritable = swapped ? rightWritable : leftWritable
-  const dispRightWritable = swapped ? leftWritable : rightWritable
+  const dispLeftLabel = swapped ? effectiveRightLabel : effectiveLeftLabel
+  const dispRightLabel = swapped ? effectiveLeftLabel : effectiveRightLabel
+  const dispLeftWritable = swapped ? effectiveRightWritable : effectiveLeftWritable
+  const dispRightWritable = swapped ? effectiveLeftWritable : effectiveRightWritable
 
-  const twoWayDiff = useMemo(
-    () => (kind === 'file-2way' ? computeLineDiff(dispLeftText, dispRightText) : null),
-    [kind, dispLeftText, dispRightText],
-  )
+  const multiDiffs = useMemo(() => {
+    if (kind !== 'multi-2way') return new Map<string, ReturnType<typeof computeLineDiff>>()
+    const map = new Map<string, ReturnType<typeof computeLineDiff>>()
+    for (const f of multiList) {
+      if (f.isBinary) continue
+      const st = multiStateMap[f.id]
+      const l = st ? st.history.present.left : f.left.content
+      const r = st ? st.history.present.right : f.right.content
+      map.set(f.id, computeLineDiff(l, r))
+    }
+    return map
+  }, [kind, multiList, multiStateMap])
+
+  const twoWayDiff = useMemo(() => {
+    if (kind === 'file-2way') return computeLineDiff(dispLeftText, dispRightText)
+    if (kind === 'multi-2way') {
+      if (!activeMultiFile || activeMultiFile.isBinary) return null
+      return swapped ? computeLineDiff(dispLeftText, dispRightText) : (multiDiffs.get(activeMultiFile.id) ?? computeLineDiff(dispLeftText, dispRightText))
+    }
+    return null
+  }, [kind, activeMultiFile, multiDiffs, dispLeftText, dispRightText, swapped])
 
   const conflictSerialized = useMemo(
     () => (kind === 'conflict-file' ? serializeConflictResolution(parsedConflict.segments, conflictHistory.present) : ''),
@@ -236,28 +296,33 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
 
   const unresolvedCount = kind === 'conflict-file' ? conflictUnresolvedCount : threeWayUnresolvedCount
 
-  const dirtyLeft = kind === 'file-2way' && rawLeft !== savedTwoWay.left
-  const dirtyRight = kind === 'file-2way' && rawRight !== savedTwoWay.right
+  const dirtyLeft = isTwoWayLike && rawLeft !== activeSaved.left
+  const dirtyRight = isTwoWayLike && rawRight !== activeSaved.right
   const isDirty =
     kind === 'file-2way'
       ? (dirtyLeft || dirtyRight)
-      : kind === 'conflict-file'
-        ? conflictSerialized !== conflictSavedSnap
-        : kind === 'file-3way'
-          ? threeWaySerialized !== threeWaySavedSnap
-          : false
+      : kind === 'multi-2way'
+        ? multiList.some((f) => {
+            const st = multiStateMap[f.id]
+            return st && (st.history.present.left !== st.saved.left || st.history.present.right !== st.saved.right)
+          })
+        : kind === 'conflict-file'
+          ? conflictSerialized !== conflictSavedSnap
+          : kind === 'file-3way'
+            ? threeWaySerialized !== threeWaySavedSnap
+            : false
 
   const canUndo =
-    kind === 'file-2way'
-      ? twoWayHistory.past.length > 0
+    isTwoWayLike
+      ? activeHistory.past.length > 0
       : kind === 'conflict-file'
         ? conflictHistory.past.length > 0
         : kind === 'file-3way'
           ? threeWayHistory.past.length > 0
           : false
   const canRedo =
-    kind === 'file-2way'
-      ? twoWayHistory.future.length > 0
+    isTwoWayLike
+      ? activeHistory.future.length > 0
       : kind === 'conflict-file'
         ? conflictHistory.future.length > 0
         : kind === 'file-3way'
@@ -266,11 +331,11 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
 
   // ── 活跃差异块导航 ──
   const activeHunkIds = useMemo<string[]>(() => {
-    if (kind === 'file-2way') return twoWayDiff?.hunks.map((h) => h.id) ?? []
+    if (isTwoWayLike) return twoWayDiff?.hunks.map((h) => h.id) ?? []
     if (kind === 'patch') return activePatchFile?.hunks.map((h) => h.id) ?? []
     if (kind === 'conflict-file') return parsedConflict.hunks.map((h) => h.id)
     return parsedThreeWay.hunks.map((h) => h.id)
-  }, [kind, twoWayDiff, activePatchFile, parsedConflict.hunks, parsedThreeWay.hunks])
+  }, [isTwoWayLike, kind, twoWayDiff, activePatchFile, parsedConflict.hunks, parsedThreeWay.hunks])
 
   const [activeHunkId, setActiveHunkId] = useState<string | null>(null)
   const effectiveActiveHunkId = useMemo(() => {
@@ -283,21 +348,37 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
   const mainPaneRef = useRef<HTMLDivElement>(null)
 
   const selectPatchFile = useCallback((id: string) => {
-    setActivePatchFileId(id)
+    if (kind === 'multi-2way') {
+      setActiveMultiFileId(id)
+      setEditingSide(null)
+    } else {
+      setActivePatchFileId(id)
+    }
     setActiveHunkId(null)
     if (mainPaneRef.current) {
       mainPaneRef.current.scrollTop = 0
     }
-  }, [])
+  }, [kind])
 
   const stepFile = useCallback((delta: 1 | -1): boolean => {
-    if (kind !== 'patch' || patchFiles.length <= 1) return false
-    const curIdx = activePatchFile ? patchFiles.findIndex((f) => f.id === activePatchFile.id) : 0
-    const safeIdx = curIdx === -1 ? 0 : curIdx
-    const nextIdx = (safeIdx + delta + patchFiles.length) % patchFiles.length
-    selectPatchFile(patchFiles[nextIdx].id)
-    return true
-  }, [kind, patchFiles, activePatchFile, selectPatchFile])
+    if (kind === 'patch') {
+      if (patchFiles.length <= 1) return false
+      const curIdx = activePatchFile ? patchFiles.findIndex((f) => f.id === activePatchFile.id) : 0
+      const safeIdx = curIdx === -1 ? 0 : curIdx
+      const nextIdx = (safeIdx + delta + patchFiles.length) % patchFiles.length
+      selectPatchFile(patchFiles[nextIdx].id)
+      return true
+    }
+    if (kind === 'multi-2way') {
+      if (multiList.length <= 1) return false
+      const curIdx = activeMultiFile ? multiList.findIndex((f) => f.id === activeMultiFile.id) : 0
+      const safeIdx = curIdx === -1 ? 0 : curIdx
+      const nextIdx = (safeIdx + delta + multiList.length) % multiList.length
+      selectPatchFile(multiList[nextIdx].id)
+      return true
+    }
+    return false
+  }, [kind, patchFiles, activePatchFile, multiList, activeMultiFile, selectPatchFile])
 
   const scrollToHunk = useCallback((id: string) => {
     setActiveHunkId(id)
@@ -318,25 +399,44 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
 
   // ── 操作函数 ──
   const handleMergeTwoWay = useCallback((hunk: DiffHunk, direction: MergeDirection) => {
-    if (kind !== 'file-2way') return
+    if (!isTwoWayLike) return
     const canWriteTarget = direction === 'left-to-right' ? dispRightWritable : dispLeftWritable
     if (!canWriteTarget) return
     const applied = applyTwoWayHunk(dispLeftText, dispRightText, hunk, direction)
     const nextSnap: TwoWaySnapshot = swapped
       ? { left: applied.rightText, right: applied.leftText }
       : { left: applied.leftText, right: applied.rightText }
-    setTwoWayHistory((prev) => pushHistory(prev, nextSnap))
-  }, [kind, dispLeftText, dispRightText, dispLeftWritable, dispRightWritable, swapped])
+    if (kind === 'multi-2way' && activeMultiFile) {
+      setMultiStateMap((prev) => {
+        const cur = prev[activeMultiFile.id]
+        if (!cur) return prev
+        return { ...prev, [activeMultiFile.id]: { ...cur, history: pushHistory(cur.history, nextSnap) } }
+      })
+    } else {
+      setTwoWayHistory((prev) => pushHistory(prev, nextSnap))
+    }
+  }, [isTwoWayLike, kind, activeMultiFile, dispLeftText, dispRightText, dispLeftWritable, dispRightWritable, swapped])
 
   const handleChangeSideText = useCallback((dispSide: 'left' | 'right', value: string) => {
     const actualSide = swapped ? (dispSide === 'left' ? 'right' : 'left') : dispSide
-    setTwoWayHistory((prev) => {
-      const next = actualSide === 'left'
-        ? { ...prev.present, left: value }
-        : { ...prev.present, right: value }
-      return pushHistory(prev, next)
-    })
-  }, [swapped])
+    if (kind === 'multi-2way' && activeMultiFile) {
+      setMultiStateMap((prev) => {
+        const cur = prev[activeMultiFile.id]
+        if (!cur) return prev
+        const next = actualSide === 'left'
+          ? { ...cur.history.present, left: value }
+          : { ...cur.history.present, right: value }
+        return { ...prev, [activeMultiFile.id]: { ...cur, history: pushHistory(cur.history, next) } }
+      })
+    } else {
+      setTwoWayHistory((prev) => {
+        const next = actualSide === 'left'
+          ? { ...prev.present, left: value }
+          : { ...prev.present, right: value }
+        return pushHistory(prev, next)
+      })
+    }
+  }, [kind, activeMultiFile, swapped])
 
   const handleResolveConflict = useCallback((hunk: ConflictHunk, choice: ConflictChoice, customText?: string) => {
     const lines =
@@ -367,21 +467,33 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
 
   const handleUndo = useCallback(() => {
     if (kind === 'file-2way') setTwoWayHistory((prev) => undoHistory(prev))
-    else if (kind === 'conflict-file') setConflictHistory((prev) => undoHistory(prev))
+    else if (kind === 'multi-2way' && activeMultiFile) {
+      setMultiStateMap((prev) => {
+        const cur = prev[activeMultiFile.id]
+        if (!cur) return prev
+        return { ...prev, [activeMultiFile.id]: { ...cur, history: undoHistory(cur.history) } }
+      })
+    } else if (kind === 'conflict-file') setConflictHistory((prev) => undoHistory(prev))
     else if (kind === 'file-3way') {
       setThreeWayFullOverride(null)
       setThreeWayHistory((prev) => undoHistory(prev))
     }
-  }, [kind])
+  }, [kind, activeMultiFile])
 
   const handleRedo = useCallback(() => {
     if (kind === 'file-2way') setTwoWayHistory((prev) => redoHistory(prev))
-    else if (kind === 'conflict-file') setConflictHistory((prev) => redoHistory(prev))
+    else if (kind === 'multi-2way' && activeMultiFile) {
+      setMultiStateMap((prev) => {
+        const cur = prev[activeMultiFile.id]
+        if (!cur) return prev
+        return { ...prev, [activeMultiFile.id]: { ...cur, history: redoHistory(cur.history) } }
+      })
+    } else if (kind === 'conflict-file') setConflictHistory((prev) => redoHistory(prev))
     else if (kind === 'file-3way') {
       setThreeWayFullOverride(null)
       setThreeWayHistory((prev) => redoHistory(prev))
     }
-  }, [kind])
+  }, [kind, activeMultiFile])
 
   const handleSave = useCallback(async () => {
     if (!onSave || saving) return
@@ -398,6 +510,27 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
           const ok = await onSave('right', rawRight)
           if (ok) setSavedTwoWay((p) => ({ ...p, right: rawRight }))
           else okAll = false
+        }
+        showToast(okAll ? '保存成功' : '保存失败', okAll ? 'success' : 'error')
+      } else if (kind === 'multi-2way') {
+        let okAll = true
+        for (const f of multiList) {
+          const st = multiStateMap[f.id]
+          if (!st) continue
+          const curLeft = st.history.present.left
+          const curRight = st.history.present.right
+          if (curLeft !== st.saved.left && f.left.writable) {
+            const ok = await onSave('left', curLeft, f.id)
+            if (ok) {
+              setMultiStateMap((prev) => prev[f.id] ? { ...prev, [f.id]: { ...prev[f.id], saved: { ...prev[f.id].saved, left: curLeft } } } : prev)
+            } else okAll = false
+          }
+          if (curRight !== st.saved.right && f.right.writable) {
+            const ok = await onSave('right', curRight, f.id)
+            if (ok) {
+              setMultiStateMap((prev) => prev[f.id] ? { ...prev, [f.id]: { ...prev[f.id], saved: { ...prev[f.id].saved, right: curRight } } } : prev)
+            } else okAll = false
+          }
         }
         showToast(okAll ? '保存成功' : '保存失败', okAll ? 'success' : 'error')
       } else if (kind === 'conflict-file') {
@@ -436,7 +569,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
 
   const mergeActiveByDirection = useCallback((direction: MergeDirection) => {
     if (!effectiveActiveHunkId) return
-    if (kind === 'file-2way') {
+    if (isTwoWayLike) {
       const hunk = twoWayDiff?.hunks.find((h) => h.id === effectiveActiveHunkId)
       if (hunk) handleMergeTwoWay(hunk, direction)
     } else if (kind === 'conflict-file') {
@@ -565,14 +698,33 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
     [patchFiles],
   )
 
+  const multiItems: DiffSessionItem[] = useMemo(
+    () =>
+      multiList.map((f) => {
+        const res = multiDiffs.get(f.id)
+        return {
+          id: f.id,
+          label: f.label,
+          status: f.status,
+          stage: f.stage,
+          addedLines: res?.stats.added ?? 0,
+          removedLines: res?.stats.removed ?? 0,
+          leftPath: f.left.path,
+          rightPath: f.right.path,
+        }
+      }),
+    [multiList, multiDiffs],
+  )
+
   const lang = useMemo(() => {
     if (kind === 'patch') return detectDiffLang(activePatchFile?.displayPath)
+    if (kind === 'multi-2way') return detectDiffLang(activeMultiFile?.label)
     if (kind === 'file-2way') return detectDiffLang(dispRightLabel || dispLeftLabel)
     return detectDiffLang(outputLabel || leftLabel || rightLabel)
-  }, [kind, activePatchFile, dispRightLabel, dispLeftLabel, outputLabel, leftLabel, rightLabel])
+  }, [kind, activePatchFile, activeMultiFile, dispRightLabel, dispLeftLabel, outputLabel, leftLabel, rightLabel])
 
   const stats = useMemo(() => {
-    if (kind === 'file-2way') return twoWayDiff?.stats ?? { added: 0, removed: 0, hunks: 0 }
+    if (isTwoWayLike) return twoWayDiff?.stats ?? { added: 0, removed: 0, hunks: 0 }
     if (kind === 'patch') {
       return {
         added: activePatchFile?.addedLines ?? 0,
@@ -581,7 +733,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
       }
     }
     return { added: 0, removed: 0, hunks: activeHunkIds.length }
-  }, [kind, twoWayDiff, activePatchFile, activeHunkIds.length])
+  }, [isTwoWayLike, kind, twoWayDiff, activePatchFile, activeHunkIds.length])
 
   const handleFinishClick = async () => {
     if (!onFinish) return
@@ -599,7 +751,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
     <div class="diff-workspace" ref={containerRef} data-testid="diff-workspace">
       <div class="diff-toolbar">
         <div class="diff-toolbar-group">
-          {!hideModeToggle && (kind === 'file-2way' || kind === 'patch') && (
+          {!hideModeToggle && (isTwoWayLike || kind === 'patch') && (
             <div class="diff-mode-switch" role="group" aria-label="对比视图模式">
               <button
                 type="button"
@@ -648,7 +800,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
             </div>
           )}
 
-          {(kind === 'file-2way' || kind === 'patch') && (
+          {(isTwoWayLike || kind === 'patch') && (
             <span class="diff-summary-stats">
               <span class="diff-stat-add">+{stats.added}</span>
               <span class="diff-stat-del">-{stats.removed}</span>
@@ -666,7 +818,7 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
         </div>
 
         <div class="diff-toolbar-group">
-          {kind === 'file-2way' && (
+          {isTwoWayLike && (
             <>
               {onPickFile && (
                 <>
@@ -835,16 +987,16 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
       )}
 
       <div class="diff-body">
-        {kind === 'patch' && (
+        {(kind === 'patch' || kind === 'multi-2way') && (
           <DiffFileList
-            items={patchItems}
-            activeId={activePatchFile?.id ?? null}
+            items={kind === 'multi-2way' ? multiItems : patchItems}
+            activeId={kind === 'multi-2way' ? (activeMultiFile?.id ?? null) : (activePatchFile?.id ?? null)}
             onSelect={selectPatchFile}
           />
         )}
 
         <div class="diff-main-pane" ref={mainPaneRef}>
-          {kind === 'file-2way' && (
+          {isTwoWayLike && (
             <DiffTwoWayView
               mode={viewMode}
               blocks={twoWayDiff?.blocks ?? []}
@@ -861,6 +1013,8 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
               onChangeSideText={handleChangeSideText}
               onSelectHunk={setActiveHunkId}
               onMergeHunk={handleMergeTwoWay}
+              isBinary={kind === 'multi-2way' ? activeMultiFile?.isBinary : undefined}
+              fileStatus={kind === 'multi-2way' ? activeMultiFile?.status : undefined}
             />
           )}
 
@@ -942,7 +1096,9 @@ const DiffWorkspace: FunctionalComponent<DiffWorkspaceProps> = ({
         <span>⌘→ 左→右 / 采纳左侧</span>
         <span>⌘← 右→左 / 采纳右侧</span>
         <span>J / K 切换差异块</span>
-        {kind === 'patch' && patchFiles.length > 1 && <span>⌘↑ / ⌘↓ 切换文件</span>}
+        {((kind === 'patch' && patchFiles.length > 1) || (kind === 'multi-2way' && multiList.length > 1)) && (
+          <span>⌘↑ / ⌘↓ 切换文件</span>
+        )}
         <span>⌘Z 撤销 · ⌘S 保存</span>
         <span class="diff-status-hint">编辑态下 ⌘←/→ 保留行首尾跳转（Alt+⌘←/→ 仍可 Merge，Esc 返回）</span>
       </div>

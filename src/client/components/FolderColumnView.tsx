@@ -925,6 +925,7 @@ const FolderColumnView: FunctionalComponent<Props> = ({
               node: p.node,
               content: p.content ?? '',
               parsed: resolvedPreview.parsed,
+              theme,
               onOpenFile: onFileSelect,
             })}
           />

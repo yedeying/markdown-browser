@@ -60,6 +60,7 @@ export interface RenderColumnContext<TParsed = unknown> {
   node: FileNode
   content: string
   parsed: TParsed
+  theme?: 'dark' | 'light'
   onOpenFile: (node: FileNode) => void
 }
 

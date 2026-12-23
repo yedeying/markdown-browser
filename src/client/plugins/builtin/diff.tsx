@@ -34,11 +34,10 @@ export const diffPlugin: VmdPlugin<ReturnType<typeof parseUnifiedDiff>> = {
     )
   },
 
-  renderColumnPreview({ content, parsed }) {
+  renderColumnPreview({ content, parsed, theme }) {
     const files = parsed ?? []
     const added = files.reduce((s, f) => s + f.addedLines, 0)
     const removed = files.reduce((s, f) => s + f.removedLines, 0)
-    const previewLines = content.split('\n').slice(0, 30).join('\n')
     return (
       <div class="col-preview-diff" data-testid="col-preview-diff">
         <div class="col-preview-diff-summary">
@@ -46,7 +45,12 @@ export const diffPlugin: VmdPlugin<ReturnType<typeof parseUnifiedDiff>> = {
           <span class="diff-stat-add">+{added}</span>
           <span class="diff-stat-del">-{removed}</span>
         </div>
-        <pre class="col-preview-text">{previewLines}</pre>
+        <DiffWorkspace
+          kind="patch"
+          initialMode="unified"
+          patchContent={content}
+          theme={theme ?? 'dark'}
+        />
       </div>
     )
   },

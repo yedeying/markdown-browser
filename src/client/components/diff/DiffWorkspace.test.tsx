@@ -3,6 +3,8 @@ import { h, render } from 'preact'
 import { act } from 'preact/test-utils'
 import { Window } from 'happy-dom'
 import DiffWorkspace from './DiffWorkspace.js'
+import { diffPlugin } from '../../plugins/builtin/diff.js'
+import { parseUnifiedDiff } from '../../../shared/diff/unifiedPatch.js'
 
 let dom: Window
 let container: HTMLElement
@@ -257,4 +259,90 @@ test('patchSections shows green badges for staged M/A and red badges for unstage
   expect(badge(2).classList.contains('is-unstaged')).toBe(true)
   expect(badge(3).textContent).toBe('A')
   expect(badge(3).classList.contains('is-unstaged')).toBe(true)
+})
+
+test('multi-2way DiffWorkspace switches files with Cmd+ArrowDown, merges, and saves with fileId', async () => {
+  const saved: Array<{ side: string; content: string; fileId?: string }> = []
+  await act(async () => render(h(DiffWorkspace, {
+    kind: 'multi-2way',
+    multiFiles: [
+      {
+        id: 'm1',
+        label: 'first.ts',
+        status: 'modified',
+        stage: 'unstaged',
+        left: { path: '/l/first.ts', label: 'first.ts', content: 'const a = 1\n', writable: false, exists: true },
+        right: { path: '/r/first.ts', label: 'first.ts', content: 'const a = 2\n', writable: true, exists: true },
+      },
+      {
+        id: 'm2',
+        label: 'second.ts',
+        status: 'modified',
+        stage: 'unstaged',
+        left: { path: '/l/second.ts', label: 'second.ts', content: 'const b = 1\n', writable: false, exists: true },
+        right: { path: '/r/second.ts', label: 'second.ts', content: 'const b = 2\n', writable: true, exists: true },
+      },
+    ],
+    theme: 'dark',
+    onSave: async (side, content, fileId) => {
+      saved.push({ side, content, fileId })
+      return true
+    },
+  }), container))
+
+  const items = container.querySelectorAll('.diff-file-item')
+  expect(items).toHaveLength(2)
+  expect(container.querySelector('.diff-col-label')?.textContent).toBe('first.ts')
+
+  // Merge first.ts left -> right
+  await act(async () => {
+    dom.dispatchEvent(new dom.KeyboardEvent('keydown', {
+      key: 'ArrowRight',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    }) as unknown as Event)
+  })
+  // Switch to second.ts via Cmd+ArrowDown
+  await act(async () => {
+    dom.dispatchEvent(new dom.KeyboardEvent('keydown', {
+      key: 'ArrowDown',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    }) as unknown as Event)
+  })
+  expect(container.querySelector('.diff-col-label')?.textContent).toBe('second.ts')
+
+  // Save persists first.ts edit with fileId 'm1'
+  await act(async () => {
+    (container.querySelector('[data-testid="diff-save"]') as HTMLButtonElement).click()
+  })
+  expect(saved).toEqual([{ side: 'right', content: 'const a = 1\n', fileId: 'm1' }])
+})
+
+test('diffPlugin.renderColumnPreview renders full highlighted DiffWorkspace instead of truncated plain pre', async () => {
+  const sample = [
+    'diff --git a/src/demo.ts b/src/demo.ts',
+    '--- a/src/demo.ts',
+    '+++ b/src/demo.ts',
+    '@@ -1,2 +1,2 @@',
+    ' const keep = true',
+    '-const v = 1',
+    '+const v = 2',
+  ].join('\n')
+  const parsed = parseUnifiedDiff(sample)
+  await act(async () => {
+    render(diffPlugin.renderColumnPreview!({
+      node: { name: 'demo.diff', type: 'file', path: 'demo.diff' },
+      content: sample,
+      parsed,
+      theme: 'dark',
+      onOpenFile: () => {},
+    }) as ReturnType<typeof h>, container)
+  })
+
+  expect(container.querySelector('[data-testid="col-preview-diff"]')).toBeTruthy()
+  expect(container.querySelector('[data-testid="diff-workspace"]')).toBeTruthy()
+  expect(container.querySelector('pre.col-preview-text')).toBeNull()
 })

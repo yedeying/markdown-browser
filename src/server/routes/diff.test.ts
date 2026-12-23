@@ -83,7 +83,51 @@ test('buildGitToolCommands generates difftool and mergetool config entries', () 
   const cmds = buildGitToolCommands('/usr/local/bin/vmd', true)
   const joined = cmds.map((c) => c.args.join(' '))
   expect(joined.some((s) => s.includes('--global diff.tool vmd'))).toBe(true)
-  expect(joined.some((s) => s.includes('--global difftool.vmd.cmd') && s.includes('diff "$LOCAL" "$REMOTE"'))).toBe(true)
+  expect(joined.some((s) => s.includes('--global difftool.vmd.cmd') && s.includes('--partial-changeset --relative-path "$MERGED" "$LOCAL" "$REMOTE"'))).toBe(true)
   expect(joined.some((s) => s.includes('--global merge.tool vmd'))).toBe(true)
   expect(joined.some((s) => s.includes('--global mergetool.vmd.trustExitCode true'))).toBe(true)
+})
+
+test('multi-2way diff router returns session entries and saves by fileId', async () => {
+  const targetA = join(dir, 'a.txt')
+  writeFileSync(targetA, 'oldA')
+  const { app } = createDiffRouter(
+    {
+      kind: 'multi-2way',
+      title: 'Git Difftool (2 个文件)',
+      multiFiles: [
+        {
+          id: 'f1',
+          label: 'a.txt',
+          status: 'modified',
+          left: { path: leftFile, label: 'a.txt', content: 'oldA', writable: false, exists: true },
+          right: { path: targetA, label: 'a.txt', content: 'oldA', writable: false, exists: true },
+        },
+        {
+          id: 'f2',
+          label: 'b.txt',
+          status: 'added',
+          left: { path: '/dev/null', label: '（新文件）', content: '', writable: false, exists: false },
+          right: { path: rightFile, label: 'b.txt', content: 'hello\nnew', writable: false, exists: true },
+        },
+      ],
+    },
+    distDir,
+    () => {},
+  )
+
+  const res = await app.request('/api/diff/session')
+  expect(res.status).toBe(200)
+  const body = await res.json() as { kind: string; title: string; multiFiles: Array<{ id: string }> }
+  expect(body.kind).toBe('multi-2way')
+  expect(body.title).toBe('Git Difftool (2 个文件)')
+  expect(body.multiFiles.map((f) => f.id)).toEqual(['f1', 'f2'])
+
+  // tmpdir files remain read-only
+  const saveRes = await app.request('/api/diff/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileId: 'f1', side: 'right', content: 'hack' }),
+  })
+  expect(saveRes.status).toBe(403)
 })
