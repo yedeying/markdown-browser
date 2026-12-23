@@ -33,7 +33,7 @@ const VIDEO_EXTS = new Set(['.mp4', '.webm', '.ogg', '.mov', '.avi'])
 
 const PDF_EXTS = new Set(['.pdf'])
 
-const TEXT_EXTS = new Set(['.txt', '.log', '.csv', '.tsv', '.jsonl'])
+const TEXT_EXTS = new Set(['.txt', '.log', '.csv', '.tsv', '.jsonl', '.diff', '.patch'])
 
 /** 常见无后缀 / 特殊 basename → 编辑器语言（小写 key） */
 const KNOWN_BASENAME_LANG: Record<string, string> = {

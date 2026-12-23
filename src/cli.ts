@@ -1,8 +1,11 @@
 import { resolve } from 'path'
-import { existsSync, statSync } from 'fs'
+import { existsSync, readFileSync, statSync } from 'fs'
+import { spawnSync } from 'node:child_process'
 import { startServer } from './server/index.js'
 import { readStartupConfig, resolveStartupMode } from './server/startup-mode.js'
-import type { MountConfig } from './types.js'
+import { buildGitToolCommands } from './server/routes/diff.js'
+import { hasConflictMarkers } from './shared/diff/conflictParser.js'
+import type { DiffServerConfig, MountConfig } from './types.js'
 
 // import.meta.dir 在 Bun 构建产物中返回当前文件所在目录（dist/）
 const __dirname: string = ((import.meta as unknown as Record<string, unknown>).dir as string | undefined)
@@ -14,15 +17,21 @@ Markdown Browser
 用法:
   vmd <文件或目录>                       预览单文件或目录
   vmd --workspace <工作区目录>           多挂载模式（从 <workspace>/.vmd-config.json 加载配置）
+  vmd diff <left> <right>                双文件对比（自动打开浏览器，支持 Merge & 撤销/保存）
+  vmd diff <file.diff|conflict>          预览 .diff/.patch 或解决单文件冲突标记
+  vmd diff --merge --base <B> --local <L> --remote <R> --output <M>
+  vmd merge <BASE> <LOCAL> <REMOTE> <MERGED>
+  vmd diff --setup-git [--global]        一键配置 git difftool / mergetool
 
 选项:
   -h, --help                            显示帮助信息
-  -p, --port <n>                        指定端口号（默认 8888）
+  -p, --port <n>                        指定端口号（默认 8888；diff 模式默认随机端口 0）
   --host <host>                         绑定主机（默认 0.0.0.0）
   -P, --password <pw>                   访问密码（也可用 VMD_PASSWORD 环境变量）
   --workspace <dir>                     工作区根目录（多挂载模式）
   --mount <alias>:<name>:<subpath>      追加挂载点（可多次使用），仅 --workspace 模式有效
   --plugins <dir>                       外部插件目录（也可用 VMD_PLUGINS_DIR 环境变量）
+  --no-open                             diff / merge 模式不自动打开浏览器
 
 示例:
   vmd README.md
@@ -118,7 +127,137 @@ function warn(messages: string[]) {
   }
 }
 
+async function runDiffSubcommand(subArgs: string[], isMergeAlias: boolean): Promise<number> {
+  const distPath = resolve(__dirname, 'client')
+  if (subArgs.includes('-h') || subArgs.includes('--help')) {
+    console.log(HELP)
+    return 0
+  }
+
+  let setupGit = false
+  let setupGlobal = false
+  let mergeMode = isMergeAlias
+  let openBrowser = true
+  let port = 0
+  let basePath: string | undefined
+  let localPath: string | undefined
+  let remotePath: string | undefined
+  let outputPath: string | undefined
+  let labelLeft: string | undefined
+  let labelRight: string | undefined
+  const positional: string[] = []
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i]
+    if (a === '--setup-git') setupGit = true
+    else if (a === '--global') setupGlobal = true
+    else if (a === '--merge') mergeMode = true
+    else if (a === '--no-open') openBrowser = false
+    else if (a === '-p' || a === '--port') port = parseInt(subArgs[++i] ?? '0') || 0
+    else if (a === '--base') basePath = subArgs[++i]
+    else if (a === '--local' || a === '--left') localPath = subArgs[++i]
+    else if (a === '--remote' || a === '--right') remotePath = subArgs[++i]
+    else if (a === '--output' || a === '--merged') outputPath = subArgs[++i]
+    else if (a === '--label-left') labelLeft = subArgs[++i]
+    else if (a === '--label-right') labelRight = subArgs[++i]
+    else positional.push(a)
+  }
+
+  if (setupGit) {
+    const candidateBin = resolve(__dirname, '..', 'vmd')
+    const vmdExec = existsSync(candidateBin) ? candidateBin : process.argv[1] || 'vmd'
+    const cmds = buildGitToolCommands(vmdExec, setupGlobal)
+    for (const cmd of cmds) {
+      const proc = spawnSync('git', cmd.args, { stdio: 'inherit' })
+      if (proc.status !== 0) {
+        console.error(`\x1b[31m执行失败: git ${cmd.args.join(' ')}\x1b[0m`)
+        return proc.status ?? 1
+      }
+      console.log(`git ${cmd.args.join(' ')}`)
+    }
+    console.log(`\x1b[32m✓ 已完成 Git difftool / mergetool 配置（${setupGlobal ? 'global' : 'local'}）\x1b[0m`)
+    return 0
+  }
+
+  if (!existsSync(distPath)) {
+    console.error(`\x1b[31m错误: 构建产物不存在 (${distPath})\x1b[0m`)
+    console.error('\x1b[33m请先运行: bun run build\x1b[0m')
+    return 1
+  }
+
+  let diffConfig: DiffServerConfig
+  if (mergeMode) {
+    const b = basePath ?? positional[0]
+    const l = localPath ?? positional[1]
+    const r = remotePath ?? positional[2]
+    const m = outputPath ?? positional[3]
+    if (!b || !l || !r || !m) {
+      console.error('\x1b[31m错误: merge 模式需要 base / local / remote / output 四个路径\x1b[0m')
+      return 1
+    }
+    diffConfig = {
+      kind: 'file-3way',
+      basePath: b === '/dev/null' ? '/dev/null' : resolve(b),
+      leftPath: l === '/dev/null' ? '/dev/null' : resolve(l),
+      rightPath: r === '/dev/null' ? '/dev/null' : resolve(r),
+      outputPath: resolve(m),
+      labelBase: 'BASE',
+      labelLeft: labelLeft || 'LOCAL',
+      labelRight: labelRight || 'REMOTE',
+      labelOutput: 'MERGED',
+      openBrowser,
+    }
+  } else if (positional.length >= 2) {
+    const left = positional[0]
+    const right = positional[1]
+    diffConfig = {
+      kind: 'file-2way',
+      leftPath: left === '/dev/null' ? '/dev/null' : resolve(left),
+      rightPath: right === '/dev/null' ? '/dev/null' : resolve(right),
+      labelLeft,
+      labelRight,
+      openBrowser,
+    }
+  } else if (positional.length === 1) {
+    const target = resolve(positional[0])
+    if (!existsSync(target) || !statSync(target).isFile()) {
+      console.error(`\x1b[31m错误: 文件不存在: ${positional[0]}\x1b[0m`)
+      return 1
+    }
+    const lower = target.toLowerCase()
+    if (lower.endsWith('.diff') || lower.endsWith('.patch')) {
+      diffConfig = { kind: 'patch', patchPath: target, openBrowser }
+    } else {
+      const content = readFileSync(target, 'utf-8')
+      if (hasConflictMarkers(content)) {
+        diffConfig = { kind: 'conflict-file', outputPath: target, openBrowser }
+      } else {
+        console.error('\x1b[31m错误: 请提供两个文件进行对比，或传入 .diff/.patch / 含冲突标记的文件\x1b[0m')
+        return 1
+      }
+    }
+  } else {
+    console.error('\x1b[31m错误: vmd diff 需要至少 1 个参数（或使用 --setup-git）\x1b[0m')
+    return 1
+  }
+
+  const exitCode = await startServer({
+    mode: 'diff',
+    diffConfig,
+    port,
+    host: '127.0.0.1',
+    distPath,
+  })
+  return typeof exitCode === 'number' ? exitCode : 0
+}
+
 async function main() {
+  const rawSub = process.argv[2]
+  if (rawSub === 'diff' || rawSub === 'merge') {
+    const code = await runDiffSubcommand(process.argv.slice(3), rawSub === 'merge')
+    process.exit(code)
+  }
+
   const parsed = parseArgs(process.argv)
   if (!parsed) return
 

@@ -132,6 +132,10 @@ interface Props {
   showHidden?: boolean
   /** 懒加载文件夹 children（列视图钻入 / 新建后强制刷新） */
   loadChildren?: (path: string, force?: boolean) => void
+  /** 手动双文件对比 */
+  compareSourcePath?: string | null
+  onSelectCompareSource?: (path: string) => void
+  onCompareFiles?: (leftPath: string, rightPath: string) => void
 }
 
 const FolderView: FunctionalComponent<Props> = ({
@@ -147,6 +151,9 @@ const FolderView: FunctionalComponent<Props> = ({
   shareMode = false,
   showHidden = false,
   loadChildren,
+  compareSourcePath = null,
+  onSelectCompareSource,
+  onCompareFiles,
 }) => {
   // 分享弹窗
   const [shareTarget, setShareTarget] = useState<FileNode | null>(null)
@@ -836,12 +843,32 @@ const FolderView: FunctionalComponent<Props> = ({
       ]
     }
 
+    const twoSelectedFiles =
+      targets.length === 2 && targets[0].type === 'file' && targets[1].type === 'file'
+
     return [
       {
         label: target.type === 'folder' ? '打开文件夹' : '打开文件',
         icon: target.type === 'folder' ? 'folder-open' : 'file',
         onClick: () => openNode(target),
       },
+      ...(twoSelectedFiles && onCompareFiles ? [{
+        label: '对比这 2 个文件',
+        icon: 'git-compare',
+        onClick: () => onCompareFiles(targets[0].path, targets[1].path),
+      } as ContextMenuItem] : []),
+      ...(!isMulti && target.type === 'file' && onSelectCompareSource ? [
+        {
+          label: '选择用于对比',
+          icon: 'git-compare',
+          onClick: () => onSelectCompareSource(target.path),
+        } as ContextMenuItem,
+        ...(compareSourcePath && compareSourcePath !== target.path && onCompareFiles ? [{
+          label: `与 ${compareSourcePath.split('/').pop()} 对比`,
+          icon: 'arrow-left-right',
+          onClick: () => onCompareFiles(compareSourcePath, target.path),
+        } as ContextMenuItem] : []),
+      ] : []),
       {
         label: '下载',
         icon: 'download',
@@ -1134,6 +1161,19 @@ const FolderView: FunctionalComponent<Props> = ({
           >
             复制
           </button>
+          {(() => {
+            const chosen = selectableNodes.filter(n => selectedPaths.has(n.path))
+            const canCompareTwo = !shareMode && onCompareFiles && chosen.length === 2 && chosen[0].type === 'file' && chosen[1].type === 'file'
+            return canCompareTwo ? (
+              <button
+                class="btn"
+                data-testid="folder-compare-selected"
+                onClick={() => onCompareFiles(chosen[0].path, chosen[1].path)}
+              >
+                对比
+              </button>
+            ) : null
+          })()}
           <button
             class="btn"
             disabled={selectedPaths.size === 0}

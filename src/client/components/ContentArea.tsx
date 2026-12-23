@@ -19,6 +19,8 @@ import { getScroll, setScroll } from '../utils/scrollMemory.js'
 import { stickyScrollToEnd } from '../utils/scrollPin.js'
 import { findNodeByPath } from '../utils/treeNode.js'
 import { getMdDraft, setMdDraft, clearMdDraft } from '../utils/mdDraft.js'
+import { hasConflictMarkers } from '../../shared/diff/conflictParser.js'
+import DiffWorkspace from './diff/DiffWorkspace.js'
 import { useDelayedFlag } from '../hooks/useDelayedFlag.js'
 import { mediaPlaylistForPath } from '../utils/galleryMedia.js'
 import { pluginRegistry, usePluginsVersion } from '../plugins/registry.js'
@@ -162,6 +164,10 @@ interface Props {
   shareMode?: boolean
   /** 是否显示隐藏文件（点文件），默认隐藏 */
   showHidden?: boolean
+  /** 手动双文件对比透传给 FolderView */
+  compareSourcePath?: string | null
+  onSelectCompareSource?: (path: string) => void
+  onCompareFiles?: (leftPath: string, rightPath: string) => void
 }
 
 const ContentArea: FunctionalComponent<Props> = ({
@@ -193,6 +199,9 @@ const ContentArea: FunctionalComponent<Props> = ({
   onSwipe,
   shareMode = false,
   showHidden = false,
+  compareSourcePath = null,
+  onSelectCompareSource,
+  onCompareFiles,
 }) => {
   const isShareMode = shareMode || !!getSharePrefix()
   const pluginsVersion = usePluginsVersion()
@@ -257,6 +266,12 @@ const ContentArea: FunctionalComponent<Props> = ({
   const livePreviewTrailRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const livePreviewPendingRef = useRef(content || '')
   const [saving, setSaving] = useState(false)
+  const [conflictModePath, setConflictModePath] = useState<string | null>(null)
+  const fileHasConflicts = useMemo(
+    () => !isShareMode && isEditable && contentReady && content !== null && hasConflictMarkers(content),
+    [isShareMode, isEditable, contentReady, content],
+  )
+  const showingConflictResolver = !!filePath && fileHasConflicts && conflictModePath === filePath
   // SSE 检测到磁盘变化、但本地有未保存编辑时：不静默覆盖，弹出提示条让用户选择
   const [externalUpdatePending, setExternalUpdatePending] = useState(false)
   // 待恢复滚动位置的文件路径与可选实时高度（打开文件 / 静默重载都会置位）；
@@ -1028,6 +1043,9 @@ const ContentArea: FunctionalComponent<Props> = ({
           shareMode={isShareMode}
           showHidden={showHidden}
           loadChildren={loadChildren}
+          compareSourcePath={compareSourcePath}
+          onSelectCompareSource={onSelectCompareSource}
+          onCompareFiles={onCompareFiles}
         />
       )
     }
@@ -1107,6 +1125,22 @@ const ContentArea: FunctionalComponent<Props> = ({
           icon={<Icon name="ban" size={40} aria-hidden="true" />}
           title="不支持预览此文件类型"
         />
+      )
+    }
+
+    // 单文件内联 Git 冲突解决器
+    if (showingConflictResolver && content !== null) {
+      return (
+        <div class="content-conflict-wrap" data-testid="content-conflict-resolver">
+          <DiffWorkspace
+            kind="conflict-file"
+            outputLabel={fileName || filePath}
+            outputContent={content}
+            theme={theme}
+            onSave={onSave ? async (_side, next) => await onSave(filePath, next) : undefined}
+            onClose={() => setConflictModePath(null)}
+          />
+        </div>
       )
     }
 
@@ -1539,6 +1573,21 @@ const ContentArea: FunctionalComponent<Props> = ({
           onReload={handleExternalReload}
           onDismiss={handleDismissExternalUpdate}
         />
+      )}
+
+      {!isFolderView && fileHasConflicts && !showingConflictResolver && filePath && (
+        <div class="diff-conflict-banner" data-testid="file-conflict-banner">
+          <Icon name="alert" size={15} aria-hidden="true" />
+          <span>检测到 Git 合并冲突标记（&lt;&lt;&lt;&lt;&lt;&lt;&lt; / ======= / &gt;&gt;&gt;&gt;&gt;&gt;&gt;）</span>
+          <button
+            type="button"
+            class="btn btn-primary diff-inline-btn"
+            data-testid="open-conflict-resolver"
+            onClick={() => setConflictModePath(filePath)}
+          >
+            打开冲突解决器
+          </button>
+        </div>
       )}
 
       {/* 文件视图面包屑（与列模式共用 FolderBreadcrumb 样式与交互） */}

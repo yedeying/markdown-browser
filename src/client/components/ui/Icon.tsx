@@ -52,6 +52,14 @@ import {
   PanelRightClose,
   PanelRightOpen,
   ArrowUp,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowLeftRight,
+  GitCompareArrows,
+  Undo2,
+  Redo2,
+  Save,
   Anchor,
   Search,
 } from 'lucide-preact'
@@ -110,6 +118,14 @@ export type IconName =
   | 'panel-right-close'
   | 'panel-right-open'
   | 'arrow-up'
+  | 'arrow-down'
+  | 'arrow-left'
+  | 'arrow-right'
+  | 'arrow-left-right'
+  | 'git-compare'
+  | 'undo'
+  | 'redo'
+  | 'save'
   | 'anchor'
   | 'search'
 
@@ -167,6 +183,14 @@ const ICONS = {
   'panel-right-close': PanelRightClose,
   'panel-right-open': PanelRightOpen,
   'arrow-up': ArrowUp,
+  'arrow-down': ArrowDown,
+  'arrow-left': ArrowLeft,
+  'arrow-right': ArrowRight,
+  'arrow-left-right': ArrowLeftRight,
+  'git-compare': GitCompareArrows,
+  undo: Undo2,
+  redo: Redo2,
+  save: Save,
   anchor: Anchor,
   search: Search,
 } as const

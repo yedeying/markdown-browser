@@ -71,10 +71,26 @@ export interface AdminSettings {
   configPath: string
 }
 
+export interface DiffServerConfig {
+  kind: 'file-2way' | 'file-3way' | 'patch' | 'conflict-file'
+  leftPath?: string
+  rightPath?: string
+  basePath?: string
+  outputPath?: string
+  patchPath?: string
+  labelLeft?: string
+  labelRight?: string
+  labelBase?: string
+  labelOutput?: string
+  openBrowser?: boolean
+}
+
 export interface ServerConfig {
-  mode: 'dir' | 'single' | 'multi'
+  mode: 'dir' | 'single' | 'multi' | 'diff'
   // dir / single 模式：单一路径
   basePath?: string
+  // diff 模式：临时对比/合并会话配置
+  diffConfig?: DiffServerConfig
   // multi 模式：多挂载点
   workspace?: string           // 工作区根目录（存放 .vmd-config.json）
   mounts?: MountConfig[]       // 初始化挂载点

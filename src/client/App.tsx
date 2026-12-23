@@ -15,7 +15,10 @@ import AdminPanel from './components/AdminPanel.js'
 import MountSelector from './components/MountSelector.js'
 import SettingsDialog from './components/SettingsDialog.js'
 import QuickOpenModal from './components/QuickOpenModal.js'
-import { watchUrl, fetchPathStat, syncWatchedDirs, getSharePrefix } from './utils/fsApi.js'
+import CliDiffApp from './components/diff/CliDiffApp.js'
+import DiffWorkspace from './components/diff/DiffWorkspace.js'
+import { showToast } from './components/ui/Toast.js'
+import { apiFetch, watchUrl, fetchPathStat, syncWatchedDirs, getSharePrefix } from './utils/fsApi.js'
 import { revealHiddenForPath, isHiddenPath } from './utils/hiddenFiles.js'
 import { getPref, getShowHidden, setPref, setShowHidden, subscribePref } from './utils/prefs.js'
 import { isOverlayBlocking } from './utils/keyboardNav.js'
@@ -27,7 +30,7 @@ import { findNodeByPath } from './utils/treeNode.js'
 // 模式由服务端注入（'dir' | 'single' | 'multi'）
 declare global {
   interface Window {
-    __VMD_MODE__: 'dir' | 'single' | 'multi'
+    __VMD_MODE__: 'dir' | 'single' | 'multi' | 'diff'
     __VMD_DIR_NAME__: string
     __VMD_SHARE_TOKEN__?: string
     __VMD_SHARE_TYPE__?: 'file' | 'folder'
@@ -57,6 +60,10 @@ const App: FunctionalComponent = () => {
   // 单文件分享模式：直接渲染文件预览，无侧边栏
   if (window.__VMD_SHARE_TOKEN__ && window.__VMD_SHARE_TYPE__ === 'file') {
     return <ShareFileView />
+  }
+
+  if (mode === 'diff') {
+    return <CliDiffApp theme={theme} onThemeToggle={toggle} />
   }
 
   if (mode === 'single') {
@@ -290,6 +297,79 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
   const [settingsOpen, setSettingsOpen] = useState(false)
   // 剪贴板（跨文件夹复制/剪切）
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null)
+  // 手动双文件对比状态（写入 URL ?diff=<left>&with=<right>，刷新不丢失）
+  const parseDiffQuery = () => {
+    try {
+      const sp = new URLSearchParams(window.location.search)
+      const left = sp.get('diff')
+      const right = sp.get('with')
+      if (left && right) return { left, right }
+    } catch { /* ignore */ }
+    return null
+  }
+  const [compareSourcePath, setCompareSourcePath] = useState<string | null>(null)
+  const [activeDiffPair, setActiveDiffPair] = useState<{ left: string; right: string } | null>(() => parseDiffQuery())
+  const [diffContents, setDiffContents] = useState<{ left: string; right: string; loading: boolean; error: string | null }>({
+    left: '',
+    right: '',
+    loading: false,
+    error: null,
+  })
+  const [diffPickerSide, setDiffPickerSide] = useState<'left' | 'right' | null>(null)
+
+  const syncDiffUrl = useCallback((pair: { left: string; right: string } | null) => {
+    try {
+      const url = new URL(window.location.href)
+      if (pair) {
+        url.searchParams.set('diff', pair.left)
+        url.searchParams.set('with', pair.right)
+      } else {
+        url.searchParams.delete('diff')
+        url.searchParams.delete('with')
+      }
+      window.history.pushState(window.history.state, '', url.pathname + url.search + url.hash)
+    } catch { /* ignore */ }
+  }, [])
+
+  const handleSelectCompareSource = useCallback((path: string) => {
+    setCompareSourcePath(path)
+    const name = path.split('/').pop() || path
+    showToast(`已选定对比基准：${name}（再右键另一个文件即可对比）`, 'success')
+  }, [])
+
+  const handleCompareFiles = useCallback((left: string, right: string) => {
+    const pair = { left, right }
+    setActiveDiffPair(pair)
+    syncDiffUrl(pair)
+  }, [syncDiffUrl])
+
+  const handleCloseDiff = useCallback(() => {
+    setActiveDiffPair(null)
+    syncDiffUrl(null)
+  }, [syncDiffUrl])
+
+  useEffect(() => {
+    if (!activeDiffPair) return
+    let cancelled = false
+    setDiffContents((prev) => ({ ...prev, loading: true, error: null }))
+    void (async () => {
+      try {
+        const [lr, rr] = await Promise.all([
+          apiFetch(`/api/file/${encodeURI(activeDiffPair.left)}`),
+          apiFetch(`/api/file/${encodeURI(activeDiffPair.right)}`),
+        ])
+        if (!lr.ok) throw new Error(`左侧读取失败: HTTP ${lr.status}`)
+        if (!rr.ok) throw new Error(`右侧读取失败: HTTP ${rr.status}`)
+        const [lt, rt] = await Promise.all([lr.text(), rr.text()])
+        if (cancelled) return
+        setDiffContents({ left: lt, right: rt, loading: false, error: null })
+      } catch (e) {
+        if (cancelled) return
+        setDiffContents({ left: '', right: '', loading: false, error: String(e) })
+      }
+    })()
+    return () => { cancelled = true }
+  }, [activeDiffPair?.left, activeDiffPair?.right])
   const setRelativePoint = useCallback((path: string | null) => {
     const normalized = path ? path.replace(/^\/+|\/+$/g, '') : null
     setRelativePointState(normalized || null)
@@ -606,6 +686,7 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
 
   // 浏览器前进/后退
   const handlePopState = useCallback((e: PopStateEvent) => {
+    setActiveDiffPair(parseDiffQuery())
     const path = e.state?.path ?? stripPrefix(window.location.pathname)
     const isFolder = e.state?.isFolder
     revealHiddenForPath(path)
@@ -670,6 +751,9 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
           searchTruncatedByDepth={truncatedByDepth}
           searchDeepMode={deepMode}
           onDeepSearch={triggerDeepSearch}
+          compareSourcePath={compareSourcePath}
+          onSelectCompareSource={handleSelectCompareSource}
+          onCompareFiles={handleCompareFiles}
           headerExtra={
             mountAlias ? (
               <MountSelector
@@ -680,6 +764,47 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
           }
         />
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', minWidth: 0 }}>
+          {activeDiffPair ? (
+            <div class="web-diff-host" data-testid="web-diff-host">
+              {diffContents.loading ? (
+                <div class="diff-empty-state">正在加载对比文件…</div>
+              ) : diffContents.error ? (
+                <div class="diff-empty-state">
+                  <div>{diffContents.error}</div>
+                  <button type="button" class="btn" onClick={handleCloseDiff}>关闭对比</button>
+                </div>
+              ) : (
+                <DiffWorkspace
+                  kind="file-2way"
+                  leftPath={activeDiffPair.left}
+                  rightPath={activeDiffPair.right}
+                  leftLabel={activeDiffPair.left}
+                  rightLabel={activeDiffPair.right}
+                  leftContent={diffContents.left}
+                  rightContent={diffContents.right}
+                  leftWritable={!window.__VMD_SHARE_TOKEN__}
+                  rightWritable={!window.__VMD_SHARE_TOKEN__}
+                  theme={theme}
+                  onSave={!window.__VMD_SHARE_TOKEN__ ? async (side, next) => {
+                    const targetPath = side === 'left' ? activeDiffPair.left : activeDiffPair.right
+                    const ok = await saveFile(targetPath, next)
+                    if (ok) {
+                      setDiffContents((p) => side === 'left' ? { ...p, left: next } : { ...p, right: next })
+                      if (currentPath === targetPath) setContentForPath(targetPath, next)
+                    }
+                    return ok
+                  } : undefined}
+                  onSwap={() => {
+                    const swapped = { left: activeDiffPair.right, right: activeDiffPair.left }
+                    setActiveDiffPair(swapped)
+                    syncDiffUrl(swapped)
+                  }}
+                  onPickFile={(side) => setDiffPickerSide(side)}
+                  onClose={handleCloseDiff}
+                />
+              )}
+            </div>
+          ) : (
           <ContentArea
           filePath={currentPath}
           content={content}
@@ -730,7 +855,11 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
           onSwipe={handleSwipe}
           shareMode={!!window.__VMD_SHARE_TOKEN__}
             showHidden={showHidden}
+            compareSourcePath={compareSourcePath}
+            onSelectCompareSource={handleSelectCompareSource}
+            onCompareFiles={handleCompareFiles}
           />
+          )}
         </div>
       </div>
       {settingsOpen && (
@@ -742,9 +871,23 @@ const DirModeApp: FunctionalComponent<DirModeProps> = ({ theme, onThemeToggle, m
         />
       )}
       <QuickOpenModal
-        open={quickOpen}
-        onClose={() => setQuickOpen(false)}
-        onSelectFile={handleSelect}
+        open={quickOpen || diffPickerSide !== null}
+        onClose={() => {
+          setQuickOpen(false)
+          setDiffPickerSide(null)
+        }}
+        onSelectFile={(node) => {
+          if (diffPickerSide && activeDiffPair) {
+            const next = diffPickerSide === 'left'
+              ? { ...activeDiffPair, left: node.path }
+              : { ...activeDiffPair, right: node.path }
+            setDiffPickerSide(null)
+            setActiveDiffPair(next)
+            syncDiffUrl(next)
+            return
+          }
+          handleSelect(node)
+        }}
         showHidden={showHidden}
         relativePoint={relativePoint}
         dirName={dirName}

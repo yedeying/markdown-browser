@@ -63,6 +63,10 @@ interface Props {
   searchTruncatedByDepth?: boolean
   searchDeepMode?: boolean
   onDeepSearch?: () => void
+  /** 手动双文件对比 */
+  compareSourcePath?: string | null
+  onSelectCompareSource?: (path: string) => void
+  onCompareFiles?: (leftPath: string, rightPath: string) => void
 }
 
 function parentDirOf(path: string): string {
@@ -104,6 +108,9 @@ const Sidebar: FunctionalComponent<Props> = ({
   searchTruncatedByDepth = false,
   searchDeepMode = false,
   onDeepSearch,
+  compareSourcePath = null,
+  onSelectCompareSource,
+  onCompareFiles,
 }) => {
   const treeRef = useRef<FileTreeHandle>(null)
   const asideRef = useRef<HTMLElement>(null)
@@ -474,6 +481,18 @@ const Sidebar: FunctionalComponent<Props> = ({
           else onSetRelativePoint?.(target.path)
         },
       } as ContextMenuItem] : []),
+      ...(target.type === 'file' && onSelectCompareSource ? [
+        {
+          label: '选择用于对比',
+          icon: 'git-compare',
+          onClick: () => onSelectCompareSource(target.path),
+        } as ContextMenuItem,
+        ...(compareSourcePath && compareSourcePath !== target.path && onCompareFiles ? [{
+          label: `与 ${compareSourcePath.split('/').pop()} 对比`,
+          icon: 'arrow-left-right',
+          onClick: () => onCompareFiles(compareSourcePath, target.path),
+        } as ContextMenuItem] : []),
+      ] : []),
       {
         label: '下载',
         icon: 'download',

@@ -5,6 +5,7 @@ import { imagePlugin, videoPlugin } from './media.js'
 import { pdfPlugin } from './pdf.js'
 import { jsonlPlugin } from './jsonl.js'
 import { codePlugin, plaintextPlugin } from './code.js'
+import { diffPlugin } from './diff.js'
 import { siteFolderPlugin } from './siteFolder.js'
 
 let registered = false
@@ -19,6 +20,7 @@ export function registerBuiltinPlugins(): void {
   pluginRegistry.register(videoPlugin)
   pluginRegistry.register(pdfPlugin)
   pluginRegistry.register(jsonlPlugin)
+  pluginRegistry.register(diffPlugin)
   pluginRegistry.register(codePlugin)
   pluginRegistry.register(plaintextPlugin)
   pluginRegistry.register(siteFolderPlugin)

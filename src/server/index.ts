@@ -4,6 +4,7 @@ import { join, extname } from 'path'
 import type { ServerConfig, AuthConfig, MountConfig } from '../types.js'
 import { createDirRouter } from './routes/dir.js'
 import { createSingleRouter } from './routes/single.js'
+import { createDiffRouter } from './routes/diff.js'
 import { createAdminRoutes } from './routes/admin.js'
 import { generateSigningKey } from './auth.js'
 import { MountManager } from './mount-manager.js'
@@ -68,7 +69,12 @@ function renderMultiIndex(distPath: string, payload: {
   }
 }
 
-export async function startServer(config: ServerConfig) {
+export async function startServer(config: ServerConfig): Promise<number | void> {
+  if (config.mode === 'diff') {
+    if (!config.diffConfig) throw new Error('diffConfig is required in diff mode')
+    return await startDiffServer(config, config.diffConfig)
+  }
+
   const port = await findAvailablePort(config.port, config.host)
 
   // 访问密码（全局）
@@ -134,6 +140,53 @@ export async function startServer(config: ServerConfig) {
     router.watcher.close()
     server.stop()
     process.exit(0)
+  })
+}
+
+// ============================================================
+// Diff / Merge 临时会话模式（127.0.0.1 随机端口，阻塞至完成/取消）
+// ============================================================
+
+async function startDiffServer(config: ServerConfig, diffConfig: NonNullable<ServerConfig['diffConfig']>): Promise<number> {
+  return await new Promise<number>((resolveExit) => {
+    let settled = false
+    let server: ReturnType<typeof Bun.serve> | null = null
+
+    const finish = (code: number) => {
+      if (settled) return
+      settled = true
+      process.removeListener('SIGINT', onSig)
+      process.removeListener('SIGTERM', onSig)
+      try { server?.stop(true) } catch { /* ignore */ }
+      resolveExit(code)
+    }
+
+    const onSig = () => {
+      console.log('\n\x1b[33m已取消 Diff/Merge 会话\x1b[0m')
+      finish(1)
+    }
+    process.once('SIGINT', onSig)
+    process.once('SIGTERM', onSig)
+
+    const { app } = createDiffRouter(diffConfig, config.distPath, finish)
+    server = Bun.serve({
+      port: config.port > 0 ? config.port : 0,
+      hostname: '127.0.0.1',
+      idleTimeout: 0,
+      fetch: app.fetch,
+    })
+
+    const url = `http://127.0.0.1:${server.port}`
+    console.log(`\x1b[36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m`)
+    console.log(`\x1b[32m✓ VMD Diff/Merge 会话已启动\x1b[0m`)
+    console.log(`  URL: \x1b[34m${url}\x1b[0m`)
+    console.log(`  模式: \x1b[33m${diffConfig.kind}\x1b[0m`)
+    console.log(`\x1b[90m  在页面点击「完成 / 取消」或按 Ctrl+C 结束\x1b[0m`)
+    console.log(`\x1b[36m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\x1b[0m`)
+
+    if (diffConfig.openBrowser !== false) {
+      openBrowser(url)
+    }
   })
 }
 
