@@ -1800,7 +1800,11 @@ const FolderView: FunctionalComponent<Props> = ({
             colCount={masonryColCount}
           />
         )
-      ) : (
+      ) : effectiveView === 'column' ? null : (
+        null
+      )}
+
+      {effectiveView === 'column' && children.length > 0 && (
         <FolderColumnView
           rootNode={node}
           tree={tree}
@@ -1819,6 +1823,7 @@ const FolderView: FunctionalComponent<Props> = ({
           shareMode={shareMode}
           sortField={sortPref.field}
           sortOrder={sortPref.order}
+          hidden={historyActive || diffActive}
         />
       )}
 

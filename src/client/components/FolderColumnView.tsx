@@ -126,6 +126,8 @@ interface Props {
   onSaveFile?: (path: string, content: string) => Promise<boolean>
   sortField?: SortField
   sortOrder?: SortOrder
+  /** 隐藏但保持挂载（例如切换到 Git Diff / History 时保留列栈与当前目录） */
+  hidden?: boolean
 }
 
 interface ColumnFolderPaneProps {
@@ -265,7 +267,10 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   onSaveFile,
   sortField = 'name',
   sortOrder = 'asc',
+  hidden = false,
 }) => {
+  const hiddenRef = useRef(hidden)
+  hiddenRef.current = hidden
   const [columnStack, setColumnStack] = useState<FileNode[]>([rootNode])
   const [selectedInCol, setSelectedInCol] = useState<Record<number, string>>({})
   const [preview, setPreview] = useState<PreviewState | null>(null)
@@ -720,6 +725,7 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   // 列内编辑态支持 Cmd/Ctrl+S 手动保存
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (hiddenRef.current) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         if (colEditingRef.current && colUnsavedRef.current) {
           e.preventDefault()
@@ -735,6 +741,7 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   // 列视图键盘导航
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (hiddenRef.current) return
       if (colEditingRef.current) return
       if (getNavFocus() !== 'folder') return
       // 列预览内只读 CodeMirror 不阻断翻行 / 换文件
@@ -968,6 +975,7 @@ const FolderColumnView: FunctionalComponent<Props> = ({
   // 始终把旧祖先列向左隐藏，保持当前活跃列与右侧预览区贴合且不裁切活跃列
   const hasPreview = preview !== null
   useEffect(() => {
+    if (hidden) return
     const raf = requestAnimationFrame(() => {
       const wrap = wrapRef.current
       if (!wrap) return
@@ -984,11 +992,12 @@ const FolderColumnView: FunctionalComponent<Props> = ({
       )
     })
     return () => cancelAnimationFrame(raf)
-  }, [activeColIndex, columnStack.length, hasPreview])
+  }, [activeColIndex, columnStack.length, hasPreview, hidden])
 
   return (
     <div
       class={`folder-columns-outer${hasPreview ? ' has-preview' : ''}`}
+      style={hidden ? { display: 'none' } : undefined}
       onPointerDown={() => setNavFocus('folder')}
       onContextMenu={(e) => onBgContextMenu?.(e as MouseEvent)}
     >

@@ -224,6 +224,77 @@ test('FolderView toolbar buttons from upload to history are icon-only and Histor
   expect(container.querySelector('[data-testid="git-history-list"]')).toBeTruthy()
 })
 
+test('exiting History or Diff in column view preserves drilled subdirectory path instead of rolling back', async () => {
+  const nestedRoot: FileNode = {
+    name: 'repo',
+    type: 'folder',
+    path: 'repo',
+    children: [
+      {
+        name: 'docs',
+        type: 'folder',
+        path: 'repo/docs',
+        children: [
+          { name: 'guide.md', type: 'file', path: 'repo/docs/guide.md', size: '1.2K' },
+        ],
+      },
+    ],
+  }
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/api/git/status')) {
+      return new Response(JSON.stringify({
+        isGit: true,
+        repoName: 'repo',
+        scopePath: url.includes('docs') ? 'docs' : '',
+        branch: 'main',
+        hasChanges: true,
+      }), { status: 200 })
+    }
+    if (url.includes('/api/git/log')) {
+      return new Response(JSON.stringify({ isGit: true, commits: [], hasMore: false }), { status: 200 })
+    }
+    return new Response(JSON.stringify({}), { status: 200 })
+  }) as unknown as typeof fetch
+
+  await act(async () => render(h(FolderView, {
+    node: nestedRoot,
+    tree: [nestedRoot],
+    onSelect: () => {},
+    currentFilePath: null,
+    theme: 'dark',
+  }), container))
+  await flush()
+
+  // Switch to column view
+  const colBtn = container.querySelector('[data-testid="view-btn-column"]') as HTMLButtonElement
+  await act(async () => { colBtn.click() })
+  await flush()
+
+  // Drill into repo/docs in column view
+  const docsRow = container.querySelector('[data-path="repo/docs"]') as HTMLElement | null
+  expect(docsRow).toBeTruthy()
+  await act(async () => { docsRow!.click() })
+  await flush()
+
+  expect(container.querySelector('.folder-breadcrumb')?.textContent).toContain('docs')
+  expect(container.querySelectorAll('[data-testid="folder-column"]')).toHaveLength(2)
+
+  // Enter History
+  const histBtn = container.querySelector('[data-testid="folder-git-history-btn"]') as HTMLButtonElement
+  await act(async () => { histBtn.click() })
+  await flush()
+  expect(container.querySelector('[data-testid="git-history-list"]')).toBeTruthy()
+
+  // Exit History → column stack and breadcrumb MUST stay at repo/docs
+  await act(async () => { histBtn.click() })
+  await flush()
+  expect(container.querySelector('[data-testid="git-history-list"]')).toBeNull()
+  expect(container.querySelector('.folder-breadcrumb')?.textContent).toContain('docs')
+  expect(container.querySelectorAll('[data-testid="folder-column"]')).toHaveLength(2)
+})
+
 test('FolderView shows highlighted Diff button for git folders and toggles diff view', async () => {
   const samplePatch = [
     'diff --git a/docs/guide.md b/docs/guide.md',
