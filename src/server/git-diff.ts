@@ -9,7 +9,12 @@ export interface GitRepoStatus {
   repoName?: string
   scopePath?: string
   branch?: string
+  hasChanges?: boolean
 }
+
+export type GitCommitResult =
+  | { ok: true; hash: string; summary: string; scopePath: string }
+  | { ok: false; error: string }
 
 export interface GitRepoDiffOptions {
   staged?: boolean
@@ -66,13 +71,80 @@ export function inspectGitRepoStatus(targetDir: string): GitRepoStatus {
     if (b && b !== 'HEAD') branch = b
   }
 
+  const pathspec = scopePath ? ['--', scopePath] : []
+  const statusProc = spawnSync('git', ['status', '--porcelain', '--untracked-files=normal', ...pathspec], {
+    cwd: realRoot,
+    encoding: 'utf-8',
+    maxBuffer: 8 * 1024 * 1024,
+  })
+  const hasChanges = statusProc.status === 0 && Boolean((statusProc.stdout || '').trim())
+
   return {
     isGit: true,
     repoRoot: realRoot,
     repoName: basename(realRoot),
     scopePath,
     branch,
+    hasChanges,
   }
+}
+
+/**
+ * 自动暂存并提交指定目录及其子层级的全部修改/删除/新增文件（不影响目录外变更）。
+ */
+export function commitGitRepoScope(targetDir: string, message: string): GitCommitResult {
+  const trimmedMsg = (message || '').trim()
+  if (!trimmedMsg) {
+    return { ok: false, error: 'Commit message 不能为空' }
+  }
+
+  const st = inspectGitRepoStatus(targetDir)
+  if (!st.isGit || !st.repoRoot) {
+    return { ok: false, error: '当前目录不是 Git 仓库' }
+  }
+  if (!st.hasChanges) {
+    return { ok: false, error: '当前目录以下暂无可提交的变更' }
+  }
+
+  const repoRoot = st.repoRoot
+  const scopePath = st.scopePath || ''
+  const pathspec = scopePath ? ['--', scopePath] : []
+
+  const addProc = spawnSync('git', ['add', '-A', ...pathspec], {
+    cwd: repoRoot,
+    encoding: 'utf-8',
+  })
+  if (addProc.status !== 0) {
+    return { ok: false, error: (addProc.stderr || addProc.stdout || 'git add 失败').trim() }
+  }
+
+  const hasHead = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], {
+    cwd: repoRoot,
+    encoding: 'utf-8',
+  }).status === 0
+
+  const commitArgs = scopePath
+    ? (hasHead
+        ? ['commit', '--only', '-m', trimmedMsg, '--', scopePath]
+        : ['commit', '-m', trimmedMsg, '--', scopePath])
+    : ['commit', '-m', trimmedMsg]
+
+  const commitProc = spawnSync('git', commitArgs, {
+    cwd: repoRoot,
+    encoding: 'utf-8',
+  })
+  if (commitProc.status !== 0) {
+    return { ok: false, error: (commitProc.stderr || commitProc.stdout || 'git commit 失败').trim() }
+  }
+
+  const hashProc = spawnSync('git', ['rev-parse', '--short', 'HEAD'], {
+    cwd: repoRoot,
+    encoding: 'utf-8',
+  })
+  const hash = (hashProc.stdout || '').trim()
+  const summary = (commitProc.stdout || '').split('\n')[0]?.trim() || ''
+
+  return { ok: true, hash, summary, scopePath }
 }
 
 /**

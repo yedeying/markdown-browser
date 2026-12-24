@@ -226,9 +226,20 @@ const FolderView: FunctionalComponent<Props> = ({
   const [columnBrowsePath, setColumnBrowsePath] = useState<string | null>(null)
 
   // ── Git Diff 视图状态 ──────────────────────────────────────
-  const [gitInfo, setGitInfo] = useState<{ repoName?: string; scopePath?: string; branch?: string } | null>(null)
+  const [gitInfo, setGitInfo] = useState<{
+    repoName?: string
+    scopePath?: string
+    branch?: string
+    hasChanges: boolean
+  } | null>(null)
   const [diffActive, setDiffActive] = useState(false)
+  const [gitStatusSeq, setGitStatusSeq] = useState(0)
   const [diffRefreshSeq, setDiffRefreshSeq] = useState(0)
+  const [commitModalOpen, setCommitModalOpen] = useState(false)
+  const [commitMsg, setCommitMsg] = useState('')
+  const [commitError, setCommitError] = useState('')
+  const [committing, setCommitting] = useState(false)
+  const commitInputRef = useRef<HTMLTextAreaElement>(null)
   const [gitDiffState, setGitDiffState] = useState<{
     loading: boolean
     error: string | null
@@ -286,10 +297,16 @@ const FolderView: FunctionalComponent<Props> = ({
           repoName?: string
           scopePath?: string
           branch?: string
+          hasChanges?: boolean
         }
         if (ac.signal.aborted) return
         if (data?.isGit) {
-          setGitInfo({ repoName: data.repoName, scopePath: data.scopePath, branch: data.branch })
+          setGitInfo({
+            repoName: data.repoName,
+            scopePath: data.scopePath,
+            branch: data.branch,
+            hasChanges: Boolean(data.hasChanges),
+          })
         } else {
           setGitInfo(null)
           setDiffActive(false)
@@ -301,7 +318,52 @@ const FolderView: FunctionalComponent<Props> = ({
       }
     })()
     return () => ac.abort()
-  }, [activeBrowsePath, shareMode])
+  }, [activeBrowsePath, shareMode, gitStatusSeq])
+
+  useEffect(() => {
+    if (!commitModalOpen) return
+    requestAnimationFrame(() => {
+      commitInputRef.current?.focus()
+    })
+  }, [commitModalOpen])
+
+  const handleGitCommit = useCallback(async () => {
+    const trimmed = commitMsg.trim()
+    if (!trimmed) {
+      setCommitError('请输入 Commit message')
+      return
+    }
+    if (committing) return
+    setCommitting(true)
+    setCommitError('')
+    try {
+      const res = await apiFetch('/api/git/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: activeBrowsePath, message: trimmed }),
+      })
+      const data = await res.json().catch(() => ({})) as { ok?: boolean; hash?: string; error?: string }
+      if (!res.ok || !data.ok) {
+        const msg = data.error || `提交失败 (HTTP ${res.status})`
+        setCommitError(msg)
+        showToast(msg, 'error')
+        return
+      }
+      setCommitModalOpen(false)
+      setCommitMsg('')
+      setCommitError('')
+      setGitInfo((prev) => (prev ? { ...prev, hasChanges: false } : prev))
+      showToast(`已提交 ${data.hash || ''}：${trimmed.split('\n')[0]}`, 'success')
+      setGitStatusSeq((n) => n + 1)
+      setDiffRefreshSeq((n) => n + 1)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setCommitError(msg)
+      showToast(msg, 'error')
+    } finally {
+      setCommitting(false)
+    }
+  }, [commitMsg, committing, activeBrowsePath])
 
   // 激活 Diff 态时拉取当前目录及子层级的 Git diff
   useEffect(() => {
@@ -494,7 +556,7 @@ const FolderView: FunctionalComponent<Props> = ({
   // 列表 / 网格 / 瀑布流键盘导航（列视图由 FolderColumnView 自己处理）
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (diffActive) return
+      if (diffActive || commitModalOpen) return
       if (getNavFocus() !== 'folder') return
       if (modal || ctxMenu || bottomSheet || shareTarget || lightbox) return
       if (isTypingTarget(e.target)) return
@@ -636,6 +698,7 @@ const FolderView: FunctionalComponent<Props> = ({
     lightbox,
     currentFilePath,
     diffActive,
+    commitModalOpen,
   ])
 
   // ── 多选逻辑 ───────────────────────────────────────────────
@@ -1464,16 +1527,33 @@ const FolderView: FunctionalComponent<Props> = ({
             </>
           )}
           {gitInfo && !shareMode && (
-            <button
-              type="button"
-              class={`btn folder-view-btn folder-diff-btn${diffActive ? ' active' : ''}`}
-              data-testid="folder-git-diff-btn"
-              aria-pressed={diffActive}
-              onClick={() => setDiffActive((v) => !v)}
-              title={diffActive ? '退出 Git Diff 视图' : `查看当前目录以下的 Git Diff${gitInfo.branch ? ` (${gitInfo.branch})` : ''}`}
-            >
-              <Icon name="git-compare" size={14} aria-hidden="true" /> Diff
-            </button>
+            <>
+              <button
+                type="button"
+                class={`btn folder-view-btn folder-diff-btn${diffActive ? ' active' : ''}`}
+                data-testid="folder-git-diff-btn"
+                aria-pressed={diffActive}
+                onClick={() => setDiffActive((v) => !v)}
+                title={diffActive ? '退出 Git Diff 视图' : `查看当前目录以下的 Git Diff${gitInfo.branch ? ` (${gitInfo.branch})` : ''}`}
+              >
+                <Icon name="git-compare" size={14} aria-hidden="true" /> Diff
+              </button>
+              {gitInfo.hasChanges && (
+                <button
+                  type="button"
+                  class="btn folder-view-btn folder-commit-btn"
+                  data-testid="folder-git-commit-btn"
+                  onClick={() => {
+                    setCommitMsg('')
+                    setCommitError('')
+                    setCommitModalOpen(true)
+                  }}
+                  title={`自动暂存并提交${gitInfo.scopePath ? ` ${gitInfo.scopePath} 及以下` : '当前仓库'}的修改与新增文件`}
+                >
+                  <Icon name="git-commit" size={14} aria-hidden="true" /> Commit
+                </button>
+              )}
+            </>
           )}
           <span style={{ fontSize: '12px', color: 'var(--text-muted)', marginLeft: '4px' }}>
             {children.length} 项
@@ -1502,7 +1582,10 @@ const FolderView: FunctionalComponent<Props> = ({
               type="button"
               class="btn"
               data-testid="folder-git-diff-refresh"
-              onClick={() => setDiffRefreshSeq((n) => n + 1)}
+              onClick={() => {
+                setDiffRefreshSeq((n) => n + 1)
+                setGitStatusSeq((n) => n + 1)
+              }}
             >
               重试
             </button>
@@ -1514,7 +1597,10 @@ const FolderView: FunctionalComponent<Props> = ({
               type="button"
               class="btn"
               data-testid="folder-git-diff-refresh"
-              onClick={() => setDiffRefreshSeq((n) => n + 1)}
+              onClick={() => {
+                setDiffRefreshSeq((n) => n + 1)
+                setGitStatusSeq((n) => n + 1)
+              }}
             >
               刷新
             </button>
@@ -1547,7 +1633,10 @@ const FolderView: FunctionalComponent<Props> = ({
                     type="button"
                     class="btn diff-tool-btn"
                     data-testid="folder-git-diff-refresh"
-                    onClick={() => setDiffRefreshSeq((n) => n + 1)}
+                    onClick={() => {
+                      setDiffRefreshSeq((n) => n + 1)
+                      setGitStatusSeq((n) => n + 1)
+                    }}
                     title="刷新 Git Diff"
                   >
                     刷新
@@ -1687,6 +1776,71 @@ const FolderView: FunctionalComponent<Props> = ({
       )}
 
       {/* ── Modal 弹窗 ─────────────────────────────────────── */}
+      {commitModalOpen && (
+        <div
+          class="modal-overlay"
+          data-testid="git-commit-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !committing) setCommitModalOpen(false)
+          }}
+        >
+          <div class="modal-box commit-modal-box">
+            <div class="modal-title">提交 Git 变更</div>
+            <div class="commit-modal-meta">
+              {gitInfo?.branch && <span class="commit-modal-scope">分支: {gitInfo.branch}</span>}
+              <span class="commit-modal-scope">
+                范围: {gitInfo?.scopePath || '仓库根目录'}
+              </span>
+            </div>
+            <div class="commit-modal-hint">
+              将自动暂存（git add -A）并提交本目录及以下的所有修改、删除与新增文件。
+            </div>
+            <textarea
+              ref={commitInputRef}
+              class="modal-input commit-modal-textarea"
+              data-testid="git-commit-input"
+              rows={4}
+              value={commitMsg}
+              disabled={committing}
+              placeholder="输入 Commit message（⌘Enter / Ctrl+Enter 提交）"
+              onInput={(e) => {
+                setCommitMsg((e.target as HTMLTextAreaElement).value)
+                setCommitError('')
+              }}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault()
+                  void handleGitCommit()
+                } else if (e.key === 'Escape' && !committing) {
+                  e.preventDefault()
+                  setCommitModalOpen(false)
+                }
+              }}
+            />
+            <div class="modal-error" data-testid="git-commit-error">{commitError}</div>
+            <div class="modal-actions">
+              <button
+                type="button"
+                class="btn modal-btn-cancel"
+                disabled={committing}
+                onClick={() => setCommitModalOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                data-testid="git-commit-submit"
+                disabled={committing || !commitMsg.trim()}
+                onClick={() => void handleGitCommit()}
+              >
+                {committing ? '提交中...' : '确认提交'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {modal && (
         <ContextModal
           open={true}

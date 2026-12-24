@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { collectGitRepoDiff, inspectGitRepoStatus } from './git-diff.js'
+import { collectGitRepoDiff, commitGitRepoScope, inspectGitRepoStatus } from './git-diff.js'
 import { createDirRouter } from './routes/dir.js'
 import { parseUnifiedDiff } from '../shared/diff/unifiedPatch.js'
 
@@ -159,7 +159,66 @@ test('inspectGitRepoStatus and scopeDir limit diff strictly to subdirectory and 
 
     const blocked = await router.app.request('/api/git/status?path=../outside')
     expect(blocked.status).toBe(403)
+
+    // Pre-stage root.txt (outside sub/) to ensure scoped commit leaves it untouched
+    git(repo, 'add', 'root.txt')
+    expect(inspectGitRepoStatus(sub).hasChanges).toBe(true)
+
+    // Empty message rejected
+    const emptyMsg = await router.app.request('/api/git/commit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'my-repo/sub', message: '   ' }),
+    })
+    expect(emptyMsg.status).toBe(400)
+
+    // Traversal rejected
+    const badPath = await router.app.request('/api/git/commit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: '../outside', message: 'nope' }),
+    })
+    expect(badPath.status).toBe(403)
+
+    // Scoped commit via API commits ONLY sub/child.ts and sub/new-child.md
+    const commitRes = await router.app.request('/api/git/commit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'my-repo/sub', message: 'feat: scoped commit' }),
+    })
+    expect(commitRes.status).toBe(200)
+    const commitBody = await commitRes.json() as { ok: boolean; hash: string; scopePath: string }
+    expect(commitBody.ok).toBe(true)
+    expect(commitBody.hash.length).toBeGreaterThanOrEqual(4)
+    expect(commitBody.scopePath).toBe('sub')
+
+    const committedFiles = git(repo, 'show', '--name-only', '--pretty=', 'HEAD')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .sort()
+    expect(committedFiles).toEqual(['sub/child.ts', 'sub/new-child.md'])
+
+    // sub/ is now clean while root.txt remains dirty/staged
+    expect(inspectGitRepoStatus(sub).hasChanges).toBe(false)
+    expect(inspectGitRepoStatus(repo).hasChanges).toBe(true)
+
+    // Direct call on clean dir fails gracefully
+    expect(commitGitRepoScope(sub, 'nothing').ok).toBe(false)
   } finally {
     router.watcher.close()
+  }
+
+  // Readonly mount blocks POST /api/git/commit with 403
+  const roRouter = createDirRouter(outer, distDir, null, { readonly: true })
+  try {
+    const roRes = await roRouter.app.request('/api/git/commit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'my-repo', message: 'blocked' }),
+    })
+    expect(roRes.status).toBe(403)
+  } finally {
+    roRouter.watcher.close()
   }
 })

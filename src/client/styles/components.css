@@ -4262,6 +4262,41 @@ video.media-lightbox-media {
   white-space: nowrap;
 }
 
+.commit-modal-box {
+  width: min(460px, 92vw);
+}
+
+.commit-modal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.commit-modal-scope {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--th-bg);
+  border: 1px solid var(--border);
+}
+
+.commit-modal-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 10px;
+  line-height: 1.5;
+}
+
+.commit-modal-textarea {
+  resize: vertical;
+  min-height: 88px;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 @media (max-width: 900px) {
   .diff-file-list { width: 170px; }
   .diff-status-hint { margin-left: 0; }

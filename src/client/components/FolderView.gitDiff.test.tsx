@@ -139,3 +139,65 @@ test('FolderView shows highlighted Diff button for git folders and toggles diff 
   expect(btn!.getAttribute('aria-pressed')).toBe('false')
   expect(container.querySelector('[data-testid="folder-git-diff-view"]')).toBeNull()
 })
+
+test('FolderView shows Commit button only when hasChanges=true and commits via modal', async () => {
+  let hasChanges = true
+  const commitCalls: Array<{ path: string; message: string }> = []
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/api/git/status')) {
+      return new Response(JSON.stringify({
+        isGit: true,
+        repoName: 'repo',
+        scopePath: 'docs',
+        branch: 'main',
+        hasChanges,
+      }), { status: 200 })
+    }
+    if (url.includes('/api/git/commit')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { path: string; message: string }
+      commitCalls.push(body)
+      hasChanges = false
+      return new Response(JSON.stringify({ ok: true, hash: 'abc1234', scopePath: 'docs' }), { status: 200 })
+    }
+    return new Response(JSON.stringify({}), { status: 200 })
+  }) as unknown as typeof fetch
+
+  await act(async () => render(h(FolderView, {
+    node: sampleFolder,
+    tree: [sampleFolder],
+    onSelect: () => {},
+    currentFilePath: null,
+    theme: 'dark',
+  }), container))
+  await flush()
+
+  const commitBtn = container.querySelector('[data-testid="folder-git-commit-btn"]') as HTMLButtonElement | null
+  expect(commitBtn).toBeTruthy()
+
+  // Open modal
+  await act(async () => { commitBtn!.click() })
+  await flush()
+
+  const modal = container.querySelector('[data-testid="git-commit-modal"]')
+  expect(modal).toBeTruthy()
+
+  const textarea = container.querySelector('[data-testid="git-commit-input"]') as HTMLTextAreaElement
+  await act(async () => {
+    textarea.value = 'docs: update guide'
+    textarea.dispatchEvent(new dom.Event('input', { bubbles: true }) as unknown as Event)
+  })
+
+  const submitBtn = container.querySelector('[data-testid="git-commit-submit"]') as HTMLButtonElement
+  expect(submitBtn.disabled).toBe(false)
+
+  await act(async () => { submitBtn.click() })
+  await flush()
+
+  expect(commitCalls).toEqual([{ path: 'repo/docs', message: 'docs: update guide' }])
+  expect(container.querySelector('[data-testid="git-commit-modal"]')).toBeNull()
+  // Allow optimistic update and follow-up /api/git/status refresh to settle
+  await flush()
+  expect(Boolean(container.querySelector('[data-testid="folder-git-commit-btn"]'))).toBe(false)
+})

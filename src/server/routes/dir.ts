@@ -21,7 +21,7 @@ import {
   safeGrepSearch,
 } from '../path-safety.js'
 import { decodeTextBuffer, MAX_TEXT_PREVIEW_BYTES } from '../decodeText.js'
-import { collectGitRepoDiff, inspectGitRepoStatus } from '../git-diff.js'
+import { collectGitRepoDiff, commitGitRepoScope, inspectGitRepoStatus } from '../git-diff.js'
 import { scoreFileMatch } from '../../shared/searchScore.js'
 import {
   transformImage,
@@ -406,6 +406,7 @@ export function createDirRouter(
       c.json({ ok: false, error: '当前挂载点为只读模式' }, 403)
     app.use('/api/save/*', async (c) => rejectReadonly(c))
     app.use('/api/fs/*', async (c) => rejectReadonly(c))
+    app.post('/api/git/commit', async (c) => rejectReadonly(c))
   }
 
   // GET /api/files - 文件树
@@ -525,7 +526,25 @@ export function createDirRouter(
       repoName: st.repoName,
       scopePath: st.scopePath,
       branch: st.branch,
+      hasChanges: Boolean(st.hasChanges),
     })
+  })
+
+  // POST /api/git/commit — 自动暂存并提交本目录及以下的所有修改与新增文件
+  app.post('/api/git/commit', async (c) => {
+    try {
+      const body = await c.req.json() as { path?: string; message?: unknown }
+      if (typeof body.message !== 'string' || !body.message.trim()) {
+        return c.json({ ok: false, error: 'Commit message 不能为空' }, 400)
+      }
+      const resolved = resolveDirQuery(body.path || '')
+      if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, resolved.status)
+      const result = commitGitRepoScope(resolved.realTarget, body.message)
+      if (!result.ok) return c.json(result, 400)
+      return c.json(result, 200)
+    } catch (e) {
+      return c.json({ ok: false, error: String(e) }, 500)
+    }
   })
 
   // GET /api/git/diff?path= — 获取该目录及子层级的 Git diff（含 staged/unstaged/untracked）
