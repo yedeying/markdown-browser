@@ -194,6 +194,9 @@ test('patch mode renders empty new file state clearly', async () => {
   }), container))
 
   expect(container.querySelector('[data-testid="diff-empty-new-file"]')?.textContent).toContain('新增空文件')
+  expect(container.querySelector('[data-testid="diff-file-list"]')).toBeTruthy()
+  expect(container.querySelector('.diff-file-list-header')?.textContent).toBe('变更文件（1）')
+  expect(container.querySelectorAll('.diff-file-item')).toHaveLength(1)
 })
 
 test('patchSections shows green badges for staged M/A and red badges for unstaged/untracked changes', async () => {

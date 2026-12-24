@@ -27,7 +27,7 @@ const DiffFileList: FunctionalComponent<Props> = ({ items, activeId, onSelect })
     }
   }, [activeId])
 
-  if (items.length <= 1) return null
+  if (items.length === 0) return null
 
   const renderItem = (item: DiffSessionItem) => {
     const badge = STATUS_BADGE[item.status]
