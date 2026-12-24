@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { collectGitRepoDiff } from './git-diff.js'
+import { collectGitRepoDiff, inspectGitRepoStatus } from './git-diff.js'
+import { createDirRouter } from './routes/dir.js'
 import { parseUnifiedDiff } from '../shared/diff/unifiedPatch.js'
 
 const tempDirs: string[] = []
@@ -94,4 +95,71 @@ test('collectGitRepoDiff includes modified tracked files, untracked files, and e
     ['staged-mod.txt', 'modified'],
     ['staged-new.txt', 'added'],
   ])
+})
+
+test('inspectGitRepoStatus and scopeDir limit diff strictly to subdirectory and /api/git/* routes work', async () => {
+  const outer = mkdtempSync(join(tmpdir(), 'vmd-gitscope-'))
+  tempDirs.push(outer)
+  const repo = join(outer, 'my-repo')
+  const sub = join(repo, 'sub')
+  const distDir = join(outer, 'dist')
+  mkdirSync(sub, { recursive: true })
+  mkdirSync(distDir, { recursive: true })
+
+  git(repo, 'init', '-b', 'feat/diff-btn')
+  git(repo, 'config', 'user.email', 'test@example.com')
+  git(repo, 'config', 'user.name', 'Test User')
+  writeFileSync(join(repo, 'root.txt'), 'root-v1\n', 'utf-8')
+  writeFileSync(join(sub, 'child.ts'), 'export const x = 1\n', 'utf-8')
+  git(repo, 'add', '.')
+  git(repo, 'commit', '-m', 'init')
+
+  // Changes both at root and under sub/
+  writeFileSync(join(repo, 'root.txt'), 'root-v2\n', 'utf-8')
+  writeFileSync(join(sub, 'child.ts'), 'export const x = 2\n', 'utf-8')
+  writeFileSync(join(sub, 'new-child.md'), '# new\n', 'utf-8')
+
+  expect(inspectGitRepoStatus(outer).isGit).toBe(false)
+  const rootSt = inspectGitRepoStatus(repo)
+  expect(rootSt.isGit).toBe(true)
+  expect(rootSt.scopePath).toBe('')
+  expect(rootSt.branch).toBe('feat/diff-btn')
+
+  const subSt = inspectGitRepoStatus(sub)
+  expect(subSt.isGit).toBe(true)
+  expect(subSt.scopePath).toBe('sub')
+
+  const scoped = collectGitRepoDiff(sub, { scopeDir: sub })
+  expect(scoped).not.toBeNull()
+  expect(scoped!.scopePath).toBe('sub')
+  const scopedFiles = parseUnifiedDiff(scoped!.patchContent).map((f) => f.displayPath).sort()
+  expect(scopedFiles).toEqual(['sub/child.ts', 'sub/new-child.md'])
+
+  const router = createDirRouter(outer, distDir, null)
+  try {
+    const statusNoGit = await router.app.request('/api/git/status?path=')
+    expect(statusNoGit.status).toBe(200)
+    expect((await statusNoGit.json() as { isGit: boolean }).isGit).toBe(false)
+
+    const statusSub = await router.app.request('/api/git/status?path=my-repo/sub')
+    expect(statusSub.status).toBe(200)
+    const statusBody = await statusSub.json() as { isGit: boolean; scopePath: string; branch: string; repoRoot?: string }
+    expect(statusBody.isGit).toBe(true)
+    expect(statusBody.scopePath).toBe('sub')
+    expect(statusBody.branch).toBe('feat/diff-btn')
+    expect(statusBody.repoRoot).toBeUndefined()
+
+    const diffSub = await router.app.request('/api/git/diff?path=my-repo/sub')
+    expect(diffSub.status).toBe(200)
+    const diffBody = await diffSub.json() as { isGit: boolean; scopePath: string; patchContent: string; patchSections: Array<{ stage?: string }> }
+    expect(diffBody.isGit).toBe(true)
+    expect(diffBody.scopePath).toBe('sub')
+    expect(parseUnifiedDiff(diffBody.patchContent).map((f) => f.displayPath).sort()).toEqual(['sub/child.ts', 'sub/new-child.md'])
+    expect(diffBody.patchSections.map((s) => s.stage)).toEqual(['unstaged', 'untracked'])
+
+    const blocked = await router.app.request('/api/git/status?path=../outside')
+    expect(blocked.status).toBe(403)
+  } finally {
+    router.watcher.close()
+  }
 })

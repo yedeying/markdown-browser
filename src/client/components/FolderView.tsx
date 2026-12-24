@@ -1,6 +1,9 @@
-import { useState, useCallback, useEffect, useRef } from 'preact/hooks'
+import { useState, useCallback, useEffect, useRef, useMemo } from 'preact/hooks'
 import type { FunctionalComponent } from 'preact'
 import type { FileNode } from '../../types.js'
+import type { DiffPatchSection } from '../../shared/diff/types.js'
+import { parseUnifiedDiff } from '../../shared/diff/unifiedPatch.js'
+import DiffWorkspace from './diff/DiffWorkspace.js'
 import FolderBreadcrumb from './FolderBreadcrumb.js'
 import FolderListView from './FolderListView.js'
 import FolderGridView from './FolderGridView.js'
@@ -13,7 +16,7 @@ import BottomSheet, { type BottomSheetItem } from './BottomSheet.js'
 import ShareDialog from './ShareDialog.js'
 import UploadStatusPanel from './UploadStatusPanel.js'
 import UploadConflictModal from './UploadConflictModal.js'
-import { fsApi, fetchFilesTree } from '../utils/fsApi.js'
+import { apiFetch, fsApi, fetchFilesTree } from '../utils/fsApi.js'
 import { filterVisible } from '../utils/hiddenFiles.js'
 import { sortNodes } from '../utils/sortNodes.js'
 import { findNodeByPath } from '../utils/treeNode.js'
@@ -222,6 +225,18 @@ const FolderView: FunctionalComponent<Props> = ({
   /** 列内钻入路径（仅影响面包屑展示 / 瀑布流可见性，不改外层 selectedNode） */
   const [columnBrowsePath, setColumnBrowsePath] = useState<string | null>(null)
 
+  // ── Git Diff 视图状态 ──────────────────────────────────────
+  const [gitInfo, setGitInfo] = useState<{ repoName?: string; scopePath?: string; branch?: string } | null>(null)
+  const [diffActive, setDiffActive] = useState(false)
+  const [diffRefreshSeq, setDiffRefreshSeq] = useState(0)
+  const [gitDiffState, setGitDiffState] = useState<{
+    loading: boolean
+    error: string | null
+    patchContent: string
+    patchSections: DiffPatchSection[]
+    scopePath: string
+  }>({ loading: false, error: null, patchContent: '', patchSections: [], scopePath: '' })
+
   // 隐藏文件过滤 + 排序（列表/网格/列视图共用同一份处理后的列表，保持一致）
   const children = sortNodes(filterVisible(node.children || [], showHidden), sortPref.field, sortPref.order)
   // 列视图：瀑布流入口按「当前选中列」目录判断，而非外层 FolderView 根
@@ -245,6 +260,102 @@ const FolderView: FunctionalComponent<Props> = ({
     ? (recurseNodes ?? (recurseLoading ? [] : shallowMasonryNodes))
     : shallowMasonryNodes
   const dirName = window.__VMD_DIR_NAME__ || '文件库'
+  const activeBrowsePath = effectiveView === 'column' && columnBrowsePath != null ? columnBrowsePath : node.path
+
+  // 检查当前浏览目录是否位于 Git 仓库内
+  useEffect(() => {
+    if (shareMode) {
+      setGitInfo(null)
+      setDiffActive(false)
+      return
+    }
+    const ac = new AbortController()
+    void (async () => {
+      try {
+        const res = await apiFetch(`/api/git/status?path=${encodeURIComponent(activeBrowsePath)}`, {
+          signal: ac.signal,
+        })
+        if (ac.signal.aborted) return
+        if (!res.ok) {
+          setGitInfo(null)
+          setDiffActive(false)
+          return
+        }
+        const data = await res.json() as {
+          isGit?: boolean
+          repoName?: string
+          scopePath?: string
+          branch?: string
+        }
+        if (ac.signal.aborted) return
+        if (data?.isGit) {
+          setGitInfo({ repoName: data.repoName, scopePath: data.scopePath, branch: data.branch })
+        } else {
+          setGitInfo(null)
+          setDiffActive(false)
+        }
+      } catch {
+        if (ac.signal.aborted) return
+        setGitInfo(null)
+        setDiffActive(false)
+      }
+    })()
+    return () => ac.abort()
+  }, [activeBrowsePath, shareMode])
+
+  // 激活 Diff 态时拉取当前目录及子层级的 Git diff
+  useEffect(() => {
+    if (!diffActive || shareMode) return
+    const ac = new AbortController()
+    setGitDiffState((prev) => ({ ...prev, loading: true, error: null }))
+    void (async () => {
+      try {
+        const res = await apiFetch(`/api/git/diff?path=${encodeURIComponent(activeBrowsePath)}`, {
+          signal: ac.signal,
+        })
+        if (ac.signal.aborted) return
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const data = await res.json() as {
+          isGit?: boolean
+          scopePath?: string
+          patchContent?: string
+          patchSections?: DiffPatchSection[]
+        }
+        if (ac.signal.aborted) return
+        setGitDiffState({
+          loading: false,
+          error: null,
+          patchContent: data.patchContent || '',
+          patchSections: data.patchSections || [],
+          scopePath: data.scopePath || '',
+        })
+      } catch (e) {
+        if (ac.signal.aborted) return
+        setGitDiffState({
+          loading: false,
+          error: e instanceof Error ? e.message : String(e),
+          patchContent: '',
+          patchSections: [],
+          scopePath: '',
+        })
+      }
+    })()
+    return () => ac.abort()
+  }, [diffActive, activeBrowsePath, shareMode, diffRefreshSeq])
+
+  const gitDiffTotalStats = useMemo<{ added: number; removed: number; files: number } | null>(() => {
+    if (!diffActive) return null
+    const files =
+      gitDiffState.patchSections.length > 0
+        ? gitDiffState.patchSections.flatMap((s) => parseUnifiedDiff(s.content))
+        : parseUnifiedDiff(gitDiffState.patchContent)
+    if (files.length === 0) return null
+    return {
+      added: files.reduce((s, f) => s + f.addedLines, 0),
+      removed: files.reduce((s, f) => s + f.removedLines, 0),
+      files: files.length,
+    }
+  }, [diffActive, gitDiffState.patchSections, gitDiffState.patchContent])
 
   // 递归拉取当前目录 depth 层媒体（不写侧栏 tree）
   useEffect(() => {
@@ -383,6 +494,7 @@ const FolderView: FunctionalComponent<Props> = ({
   // 列表 / 网格 / 瀑布流键盘导航（列视图由 FolderColumnView 自己处理）
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (diffActive) return
       if (getNavFocus() !== 'folder') return
       if (modal || ctxMenu || bottomSheet || shareTarget || lightbox) return
       if (isTypingTarget(e.target)) return
@@ -523,6 +635,7 @@ const FolderView: FunctionalComponent<Props> = ({
     shareTarget,
     lightbox,
     currentFilePath,
+    diffActive,
   ])
 
   // ── 多选逻辑 ───────────────────────────────────────────────
@@ -1012,6 +1125,7 @@ const FolderView: FunctionalComponent<Props> = ({
   // ── 工具栏事件 ─────────────────────────────────────────────
   const handleViewMode = (mode: FolderViewPref) => {
     setNavFocus('folder')
+    setDiffActive(false)
     // 列视图钻入只改本地 stack；切到其它视图时把当前最深目录提交给外层
     if (effectiveView === 'column' && mode !== 'column') {
       const folder = columnActiveFolderRef.current
@@ -1198,32 +1312,32 @@ const FolderView: FunctionalComponent<Props> = ({
         <div class="folder-toolbar">
           <span style={{ fontSize: '13px', color: 'var(--text-muted)', marginRight: '4px' }}>视图：</span>
           <button
-            class={`btn folder-view-btn ${effectiveView === 'list' ? 'active' : ''}`}
+            class={`btn folder-view-btn ${!diffActive && effectiveView === 'list' ? 'active' : ''}`}
             data-testid="view-btn-list"
             onClick={() => handleViewMode('list')}
             title="列表视图"
           ><Icon name="list" size={14} aria-hidden="true" /> 列表</button>
           <button
-            class={`btn folder-view-btn ${effectiveView === 'grid' ? 'active' : ''}`}
+            class={`btn folder-view-btn ${!diffActive && effectiveView === 'grid' ? 'active' : ''}`}
             data-testid="view-btn-grid"
             onClick={() => handleViewMode('grid')}
             title="网格视图"
           ><Icon name="grid" size={14} aria-hidden="true" /> 网格</button>
           <button
-            class={`btn folder-view-btn ${effectiveView === 'column' ? 'active' : ''}`}
+            class={`btn folder-view-btn ${!diffActive && effectiveView === 'column' ? 'active' : ''}`}
             data-testid="view-btn-column"
             onClick={() => handleViewMode('column')}
             title="列视图"
           ><Icon name="columns" size={14} aria-hidden="true" /> 列</button>
           {hasMedia && (
             <button
-              class={`btn folder-view-btn ${effectiveView === 'masonry' ? 'active' : ''}`}
+              class={`btn folder-view-btn ${!diffActive && effectiveView === 'masonry' ? 'active' : ''}`}
               data-testid="view-btn-masonry"
               onClick={() => handleViewMode('masonry')}
               title="瀑布流视图"
             ><Icon name="masonry" size={14} aria-hidden="true" /> 瀑布流</button>
           )}
-          {effectiveView === 'grid' && (
+          {!diffActive && effectiveView === 'grid' && (
             <div class="folder-card-size-group">
               <span style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: '24px' }}>尺寸：</span>
               {(['s', 'm', 'l'] as CardSize[]).map(size => (
@@ -1239,7 +1353,7 @@ const FolderView: FunctionalComponent<Props> = ({
               ))}
             </div>
           )}
-          {effectiveView === 'masonry' && (
+          {!diffActive && effectiveView === 'masonry' && (
             <div class="folder-masonry-opts" data-testid="masonry-opts">
               <span style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: '24px' }}>列：</span>
               <button
@@ -1349,6 +1463,18 @@ const FolderView: FunctionalComponent<Props> = ({
               )}
             </>
           )}
+          {gitInfo && !shareMode && (
+            <button
+              type="button"
+              class={`btn folder-view-btn folder-diff-btn${diffActive ? ' active' : ''}`}
+              data-testid="folder-git-diff-btn"
+              aria-pressed={diffActive}
+              onClick={() => setDiffActive((v) => !v)}
+              title={diffActive ? '退出 Git Diff 视图' : `查看当前目录以下的 Git Diff${gitInfo.branch ? ` (${gitInfo.branch})` : ''}`}
+            >
+              <Icon name="git-compare" size={14} aria-hidden="true" /> Diff
+            </button>
+          )}
           <span style={{ fontSize: '12px', color: 'var(--text-muted)', marginLeft: '4px' }}>
             {children.length} 项
           </span>
@@ -1364,7 +1490,74 @@ const FolderView: FunctionalComponent<Props> = ({
       />
 
       {/* ── 内容区 ─────────────────────────────────────────── */}
-      {children.length === 0 ? (
+      {diffActive ? (
+        gitDiffState.loading ? (
+          <div class="diff-empty-state" data-testid="folder-git-diff-loading">
+            正在加载 Git Diff…
+          </div>
+        ) : gitDiffState.error ? (
+          <div class="diff-empty-state" data-testid="folder-git-diff-error">
+            <div>加载 Git Diff 失败：{gitDiffState.error}</div>
+            <button
+              type="button"
+              class="btn"
+              data-testid="folder-git-diff-refresh"
+              onClick={() => setDiffRefreshSeq((n) => n + 1)}
+            >
+              重试
+            </button>
+          </div>
+        ) : !gitDiffState.patchContent.trim() ? (
+          <div class="diff-empty-state" data-testid="folder-git-diff-empty">
+            <div>当前目录以下暂无 Git 变更</div>
+            <button
+              type="button"
+              class="btn"
+              data-testid="folder-git-diff-refresh"
+              onClick={() => setDiffRefreshSeq((n) => n + 1)}
+            >
+              刷新
+            </button>
+          </div>
+        ) : (
+          <div class="folder-git-diff-host" data-testid="folder-git-diff-view">
+            <DiffWorkspace
+              kind="patch"
+              patchContent={gitDiffState.patchContent}
+              patchSections={gitDiffState.patchSections}
+              theme={theme}
+              headerExtra={
+                <div class="folder-git-diff-meta">
+                  {gitDiffTotalStats && (
+                    <span
+                      class="diff-total-stats"
+                      data-testid="folder-git-diff-total"
+                      title={`共 ${gitDiffTotalStats.files} 个文件变更`}
+                    >
+                      <span class="diff-stat-add">+{gitDiffTotalStats.added}</span>
+                      <span class="diff-stat-del">-{gitDiffTotalStats.removed}</span>
+                    </span>
+                  )}
+                  {gitDiffState.scopePath && (
+                    <span class="folder-git-diff-scope" title={`仅展示 ${gitDiffState.scopePath} 以下变更`}>
+                      范围: {gitDiffState.scopePath}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    class="btn diff-tool-btn"
+                    data-testid="folder-git-diff-refresh"
+                    onClick={() => setDiffRefreshSeq((n) => n + 1)}
+                    title="刷新 Git Diff"
+                  >
+                    刷新
+                  </button>
+                </div>
+              }
+            />
+          </div>
+        )
+      ) : children.length === 0 ? (
         <div class="empty-state" data-testid="folder-empty" style={{ flex: 1 }}
           onContextMenu={openBgCtxMenu}
         >

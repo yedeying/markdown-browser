@@ -21,6 +21,7 @@ import {
   safeGrepSearch,
 } from '../path-safety.js'
 import { decodeTextBuffer, MAX_TEXT_PREVIEW_BYTES } from '../decodeText.js'
+import { collectGitRepoDiff, inspectGitRepoStatus } from '../git-diff.js'
 import { scoreFileMatch } from '../../shared/searchScore.js'
 import {
   transformImage,
@@ -494,6 +495,54 @@ export function createDirRouter(
       if (e instanceof PathForbiddenError) return c.json({ error: 'Forbidden' }, 403)
       return c.json({ error: 'Not found' }, 404)
     }
+  })
+
+  const resolveDirQuery = (rawPath: string): { ok: true; realTarget: string } | { ok: false; status: 400 | 403 | 404; error: string } => {
+    const relPath = (rawPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (relPath && hasReservedSegment(relPath)) {
+      return { ok: false, status: 404, error: 'Not found' }
+    }
+    try {
+      const realTarget = resolveExistingInside(basePath, relPath, { allowSelf: true })
+      const st = statSync(realTarget)
+      if (!st.isDirectory()) {
+        return { ok: false, status: 400, error: 'Not a directory' }
+      }
+      return { ok: true, realTarget }
+    } catch (e) {
+      if (e instanceof PathForbiddenError) return { ok: false, status: 403, error: 'Forbidden' }
+      return { ok: false, status: 404, error: 'Not found' }
+    }
+  }
+
+  // GET /api/git/status?path= — 检查目录是否位于 Git 仓库内
+  app.get('/api/git/status', (c) => {
+    const resolved = resolveDirQuery(c.req.query('path') || '')
+    if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status)
+    const st = inspectGitRepoStatus(resolved.realTarget)
+    return c.json({
+      isGit: st.isGit,
+      repoName: st.repoName,
+      scopePath: st.scopePath,
+      branch: st.branch,
+    })
+  })
+
+  // GET /api/git/diff?path= — 获取该目录及子层级的 Git diff（含 staged/unstaged/untracked）
+  app.get('/api/git/diff', (c) => {
+    const resolved = resolveDirQuery(c.req.query('path') || '')
+    if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status)
+    const res = collectGitRepoDiff(resolved.realTarget, { scopeDir: resolved.realTarget })
+    if (!res) {
+      return c.json({ isGit: false, patchContent: '', patchSections: [] })
+    }
+    return c.json({
+      isGit: true,
+      repoName: res.repoName,
+      scopePath: res.scopePath,
+      patchContent: res.patchContent,
+      patchSections: res.sections,
+    })
   })
 
   // GET /api/file/:path - 读取文件内容

@@ -4222,6 +4222,41 @@ video.media-lightbox-media {
   margin-left: auto;
 }
 
+.folder-diff-btn.active {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.folder-git-diff-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+}
+
+.folder-git-diff-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.folder-git-diff-scope {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--th-bg);
+  border: 1px solid var(--border);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 @media (max-width: 900px) {
   .diff-file-list { width: 170px; }
   .diff-status-hint { margin-left: 0; }
