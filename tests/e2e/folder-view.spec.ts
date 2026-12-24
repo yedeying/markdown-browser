@@ -285,7 +285,7 @@ test('mkdir in empty folder shows new folder without reload', async ({ page }) =
     await page.click('[data-testid="tree-node-empty-folder"]')
     await expect(page.locator('[data-testid="folder-empty"]')).toBeVisible()
 
-    await page.getByTitle('新建文件夹').click()
+    await page.locator('[data-testid="folder-mkdir-btn"]').click()
     const input = page.locator('.modal-input')
     await expect(input).toBeVisible()
     // ContextModal 打开时会 rAF focus/select；等聚焦后再 fill，避免被 effect 里的 setValue('') 冲掉
