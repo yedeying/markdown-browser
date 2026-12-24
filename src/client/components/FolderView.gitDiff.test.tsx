@@ -102,6 +102,126 @@ test('FolderView hides both Diff and Commit buttons for clean git folders', asyn
 
   expect(Boolean(container.querySelector('[data-testid="folder-git-diff-btn"]'))).toBe(false)
   expect(Boolean(container.querySelector('[data-testid="folder-git-commit-btn"]'))).toBe(false)
+  // History button remains visible inside a Git repo even when clean
+  const historyBtn = container.querySelector('[data-testid="folder-git-history-btn"]') as HTMLButtonElement | null
+  expect(historyBtn).toBeTruthy()
+  expect(historyBtn!.textContent?.trim()).toBe('')
+  expect(historyBtn!.getAttribute('data-tooltip')).toBe('提交历史 (Graph)')
+})
+
+test('FolderView toolbar buttons from upload to history are icon-only and History opens graph + commit detail', async () => {
+  const samplePatch = [
+    'diff --git a/docs/guide.md b/docs/guide.md',
+    '--- a/docs/guide.md',
+    '+++ b/docs/guide.md',
+    '@@ -1 +1 @@',
+    '-v1',
+    '+v2',
+  ].join('\n')
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/api/git/status')) {
+      return new Response(JSON.stringify({
+        isGit: true,
+        repoName: 'repo',
+        scopePath: 'docs',
+        branch: 'main',
+        hasChanges: true,
+      }), { status: 200 })
+    }
+    if (url.includes('/api/git/log')) {
+      return new Response(JSON.stringify({
+        isGit: true,
+        commits: [
+          {
+            hash: 'abcdef1234567890',
+            shortHash: 'abcdef1',
+            parents: ['1111111234567890'],
+            author: 'Alice',
+            timestamp: Math.floor(Date.now() / 1000) - 120,
+            refs: ['HEAD -> main'],
+            subject: 'docs: update guide',
+          },
+          {
+            hash: '1111111234567890',
+            shortHash: '1111111',
+            parents: [],
+            author: 'Bob',
+            timestamp: Math.floor(Date.now() / 1000) - 3600,
+            refs: [],
+            subject: 'chore: init',
+          },
+        ],
+        hasMore: false,
+      }), { status: 200 })
+    }
+    if (url.includes('/api/git/commit')) {
+      return new Response(JSON.stringify({
+        hash: 'abcdef1234567890',
+        shortHash: 'abcdef1',
+        parents: ['1111111234567890'],
+        author: 'Alice',
+        email: 'alice@example.com',
+        timestamp: Math.floor(Date.now() / 1000) - 120,
+        refs: ['HEAD -> main'],
+        subject: 'docs: update guide',
+        body: 'Detailed description',
+        scopePath: 'docs',
+        patchContent: samplePatch,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({}), { status: 200 })
+  }) as unknown as typeof fetch
+
+  await act(async () => render(h(FolderView, {
+    node: sampleFolder,
+    tree: [sampleFolder],
+    onSelect: () => {},
+    currentFilePath: null,
+    theme: 'dark',
+  }), container))
+  await flush()
+
+  // All right toolbar buttons from upload to history are icon-only with data-tooltip
+  const testIds = [
+    'upload-btn',
+    'folder-mkdir-btn',
+    'folder-touch-btn',
+    'folder-git-diff-btn',
+    'folder-git-commit-btn',
+    'folder-git-history-btn',
+  ]
+  for (const id of testIds) {
+    const el = container.querySelector(`[data-testid="${id}"]`) as HTMLButtonElement | null
+    expect(el).toBeTruthy()
+    expect(el!.textContent?.trim()).toBe('')
+    expect(Boolean(el!.getAttribute('data-tooltip'))).toBe(true)
+  }
+
+  // Open Git Graph commit history
+  const histBtn = container.querySelector('[data-testid="folder-git-history-btn"]') as HTMLButtonElement
+  await act(async () => { histBtn.click() })
+  await flush()
+
+  expect(histBtn.classList.contains('active')).toBe(true)
+  expect(container.querySelector('[data-testid="git-history-list"]')).toBeTruthy()
+  const rows = container.querySelectorAll('[data-testid="git-history-row"]')
+  expect(rows).toHaveLength(2)
+
+  // Click first commit to open View Commit detail
+  await act(async () => { (rows[0] as HTMLButtonElement).click() })
+  await flush()
+
+  expect(container.querySelector('[data-testid="git-commit-detail"]')).toBeTruthy()
+  expect(container.querySelector('[data-testid="git-commit-detail-total"]')?.textContent).toBe('+1-1')
+  expect(container.querySelector('[data-testid="diff-workspace"]')).toBeTruthy()
+
+  // Return back to commit graph list
+  const backBtn = container.querySelector('[data-testid="git-history-back"]') as HTMLButtonElement
+  await act(async () => { backBtn.click() })
+  await flush()
+  expect(container.querySelector('[data-testid="git-history-list"]')).toBeTruthy()
 })
 
 test('FolderView shows highlighted Diff button for git folders and toggles diff view', async () => {

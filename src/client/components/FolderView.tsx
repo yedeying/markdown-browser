@@ -9,6 +9,7 @@ import FolderListView from './FolderListView.js'
 import FolderGridView from './FolderGridView.js'
 import FolderColumnView from './FolderColumnView.js'
 import FolderMasonryView from './FolderMasonryView.js'
+import GitHistoryView from './GitHistoryView.js'
 import MediaLightbox from './MediaLightbox.js'
 import ContextMenu, { type ContextMenuItem } from './ContextMenu.js'
 import ContextModal, { type ModalMode } from './ContextModal.js'
@@ -233,6 +234,7 @@ const FolderView: FunctionalComponent<Props> = ({
     hasChanges: boolean
   } | null>(null)
   const [diffActive, setDiffActive] = useState(false)
+  const [historyActive, setHistoryActive] = useState(false)
   const [gitStatusSeq, setGitStatusSeq] = useState(0)
   const [diffRefreshSeq, setDiffRefreshSeq] = useState(0)
   const [commitModalOpen, setCommitModalOpen] = useState(false)
@@ -278,6 +280,7 @@ const FolderView: FunctionalComponent<Props> = ({
     if (shareMode) {
       setGitInfo(null)
       setDiffActive(false)
+      setHistoryActive(false)
       return
     }
     const ac = new AbortController()
@@ -314,11 +317,13 @@ const FolderView: FunctionalComponent<Props> = ({
         } else {
           setGitInfo(null)
           setDiffActive(false)
+          setHistoryActive(false)
         }
       } catch {
         if (ac.signal.aborted) return
         setGitInfo(null)
         setDiffActive(false)
+        setHistoryActive(false)
       }
     })()
     return () => ac.abort()
@@ -561,7 +566,7 @@ const FolderView: FunctionalComponent<Props> = ({
   // 列表 / 网格 / 瀑布流键盘导航（列视图由 FolderColumnView 自己处理）
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (diffActive || commitModalOpen) return
+      if (diffActive || historyActive || commitModalOpen) return
       if (getNavFocus() !== 'folder') return
       if (modal || ctxMenu || bottomSheet || shareTarget || lightbox) return
       if (isTypingTarget(e.target)) return
@@ -703,6 +708,7 @@ const FolderView: FunctionalComponent<Props> = ({
     lightbox,
     currentFilePath,
     diffActive,
+    historyActive,
     commitModalOpen,
   ])
 
@@ -1194,6 +1200,7 @@ const FolderView: FunctionalComponent<Props> = ({
   const handleViewMode = (mode: FolderViewPref) => {
     setNavFocus('folder')
     setDiffActive(false)
+    setHistoryActive(false)
     // 列视图钻入只改本地 stack；切到其它视图时把当前最深目录提交给外层
     if (effectiveView === 'column' && mode !== 'column') {
       const folder = columnActiveFolderRef.current
@@ -1380,32 +1387,32 @@ const FolderView: FunctionalComponent<Props> = ({
         <div class="folder-toolbar">
           <span style={{ fontSize: '13px', color: 'var(--text-muted)', marginRight: '4px' }}>视图：</span>
           <button
-            class={`btn folder-view-btn ${!diffActive && effectiveView === 'list' ? 'active' : ''}`}
+            class={`btn folder-view-btn ${!diffActive && !historyActive && effectiveView === 'list' ? 'active' : ''}`}
             data-testid="view-btn-list"
             onClick={() => handleViewMode('list')}
             title="列表视图"
           ><Icon name="list" size={14} aria-hidden="true" /> 列表</button>
           <button
-            class={`btn folder-view-btn ${!diffActive && effectiveView === 'grid' ? 'active' : ''}`}
+            class={`btn folder-view-btn ${!diffActive && !historyActive && effectiveView === 'grid' ? 'active' : ''}`}
             data-testid="view-btn-grid"
             onClick={() => handleViewMode('grid')}
             title="网格视图"
           ><Icon name="grid" size={14} aria-hidden="true" /> 网格</button>
           <button
-            class={`btn folder-view-btn ${!diffActive && effectiveView === 'column' ? 'active' : ''}`}
+            class={`btn folder-view-btn ${!diffActive && !historyActive && effectiveView === 'column' ? 'active' : ''}`}
             data-testid="view-btn-column"
             onClick={() => handleViewMode('column')}
             title="列视图"
           ><Icon name="columns" size={14} aria-hidden="true" /> 列</button>
           {hasMedia && (
             <button
-              class={`btn folder-view-btn ${!diffActive && effectiveView === 'masonry' ? 'active' : ''}`}
+              class={`btn folder-view-btn ${!diffActive && !historyActive && effectiveView === 'masonry' ? 'active' : ''}`}
               data-testid="view-btn-masonry"
               onClick={() => handleViewMode('masonry')}
               title="瀑布流视图"
             ><Icon name="masonry" size={14} aria-hidden="true" /> 瀑布流</button>
           )}
-          {!diffActive && effectiveView === 'grid' && (
+          {!diffActive && !historyActive && effectiveView === 'grid' && (
             <div class="folder-card-size-group">
               <span style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: '24px' }}>尺寸：</span>
               {(['s', 'm', 'l'] as CardSize[]).map(size => (
@@ -1421,7 +1428,7 @@ const FolderView: FunctionalComponent<Props> = ({
               ))}
             </div>
           )}
-          {!diffActive && effectiveView === 'masonry' && (
+          {!diffActive && !historyActive && effectiveView === 'masonry' && (
             <div class="folder-masonry-opts" data-testid="masonry-opts">
               <span style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: '24px' }}>列：</span>
               <button
@@ -1486,19 +1493,21 @@ const FolderView: FunctionalComponent<Props> = ({
             </div>
           )}
           <div style={{ flex: 1 }} />
-          {/* 新建 / 上传按钮组 */}
+          {/* 右侧纯 icon 操作组（上传 → 历史，hover 显示文字） */}
           {!shareMode && (
             <div class="folder-toolbar-upload-wrap">
               <button
-                class="btn"
-                title="上传"
+                type="button"
+                class="btn folder-icon-btn"
+                data-tooltip="上传"
+                aria-label="上传"
                 data-testid="upload-btn"
                 onClick={(e) => {
                   e.stopPropagation()
                   setUploadMenuOpen(v => !v)
                 }}
               >
-                上传
+                <Icon name="upload" size={15} aria-hidden="true" />
               </button>
               {uploadMenuOpen && (
                 <div class="upload-menu" onClick={(e) => e.stopPropagation()}>
@@ -1522,11 +1531,37 @@ const FolderView: FunctionalComponent<Props> = ({
           )}
           {!shareMode && (
             <>
-              <button class="btn" title="新建文件夹" onClick={() => setModal({ mode: 'mkdir' })}>+ 文件夹</button>
-              <button class="btn" title="新建文件" onClick={() => setModal({ mode: 'touch' })}>+ 文件</button>
+              <button
+                type="button"
+                class="btn folder-icon-btn"
+                data-tooltip="新建文件夹"
+                aria-label="新建文件夹"
+                data-testid="folder-mkdir-btn"
+                onClick={() => setModal({ mode: 'mkdir' })}
+              >
+                <Icon name="folder-plus" size={15} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                class="btn folder-icon-btn"
+                data-tooltip="新建文件"
+                aria-label="新建文件"
+                data-testid="folder-touch-btn"
+                onClick={() => setModal({ mode: 'touch' })}
+              >
+                <Icon name="file-plus" size={15} aria-hidden="true" />
+              </button>
               {clipboard && (
-                <button class="btn" title={`粘贴 ${clipboard.nodes.length} 项`} onClick={handlePaste} disabled={busy}>
-                  粘贴
+                <button
+                  type="button"
+                  class="btn folder-icon-btn"
+                  data-tooltip={`粘贴 ${clipboard.nodes.length} 项`}
+                  aria-label={`粘贴 ${clipboard.nodes.length} 项`}
+                  data-testid="folder-paste-btn"
+                  onClick={handlePaste}
+                  disabled={busy}
+                >
+                  <Icon name="paste" size={15} aria-hidden="true" />
                 </button>
               )}
             </>
@@ -1535,28 +1570,49 @@ const FolderView: FunctionalComponent<Props> = ({
             <>
               <button
                 type="button"
-                class={`btn folder-view-btn folder-diff-btn${diffActive ? ' active' : ''}`}
+                class={`btn folder-icon-btn folder-diff-btn${diffActive ? ' active' : ''}`}
                 data-testid="folder-git-diff-btn"
                 aria-pressed={diffActive}
-                onClick={() => setDiffActive((v) => !v)}
-                title={diffActive ? '退出 Git Diff 视图' : `查看当前目录以下的 Git Diff${gitInfo.branch ? ` (${gitInfo.branch})` : ''}`}
+                aria-label={diffActive ? '退出 Diff' : `Git Diff${gitInfo.branch ? ` (${gitInfo.branch})` : ''}`}
+                data-tooltip={diffActive ? '退出 Diff' : `Git Diff${gitInfo.branch ? ` (${gitInfo.branch})` : ''}`}
+                onClick={() => {
+                  setHistoryActive(false)
+                  setDiffActive((v) => !v)
+                }}
               >
-                <Icon name="git-compare" size={14} aria-hidden="true" /> Diff
+                <Icon name="git-compare" size={15} aria-hidden="true" />
               </button>
               <button
                 type="button"
-                class="btn folder-view-btn folder-commit-btn"
+                class="btn folder-icon-btn folder-commit-btn"
                 data-testid="folder-git-commit-btn"
+                aria-label="提交变更 (Commit)"
+                data-tooltip="提交变更 (Commit)"
                 onClick={() => {
                   setCommitMsg('')
                   setCommitError('')
                   setCommitModalOpen(true)
                 }}
-                title={`自动暂存并提交${gitInfo.scopePath ? ` ${gitInfo.scopePath} 及以下` : '当前仓库'}的修改与新增文件`}
               >
-                <Icon name="git-commit" size={14} aria-hidden="true" /> Commit
+                <Icon name="git-commit" size={15} aria-hidden="true" />
               </button>
             </>
+          )}
+          {gitInfo && !shareMode && (
+            <button
+              type="button"
+              class={`btn folder-icon-btn folder-history-btn${historyActive ? ' active' : ''}`}
+              data-testid="folder-git-history-btn"
+              aria-pressed={historyActive}
+              aria-label={historyActive ? '退出提交历史' : '提交历史 (Graph)'}
+              data-tooltip={historyActive ? '退出提交历史' : '提交历史 (Graph)'}
+              onClick={() => {
+                setDiffActive(false)
+                setHistoryActive((v) => !v)
+              }}
+            >
+              <Icon name="git-graph" size={15} aria-hidden="true" />
+            </button>
           )}
           <span style={{ fontSize: '12px', color: 'var(--text-muted)', marginLeft: '4px' }}>
             {children.length} 项
@@ -1573,7 +1629,14 @@ const FolderView: FunctionalComponent<Props> = ({
       />
 
       {/* ── 内容区 ─────────────────────────────────────────── */}
-      {diffActive ? (
+      {historyActive ? (
+        <GitHistoryView
+          browsePath={activeBrowsePath}
+          theme={theme}
+          branch={gitInfo?.branch}
+          scopePath={gitInfo?.scopePath}
+        />
+      ) : diffActive ? (
         gitDiffState.loading ? (
           <div class="diff-empty-state" data-testid="folder-git-diff-loading">
             正在加载 Git Diff…

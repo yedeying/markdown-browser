@@ -58,6 +58,8 @@ import {
   ArrowLeftRight,
   GitCompareArrows,
   GitCommitHorizontal,
+  GitGraph,
+  Upload,
   Undo2,
   Redo2,
   Save,
@@ -125,6 +127,8 @@ export type IconName =
   | 'arrow-left-right'
   | 'git-compare'
   | 'git-commit'
+  | 'git-graph'
+  | 'upload'
   | 'undo'
   | 'redo'
   | 'save'
@@ -191,6 +195,8 @@ const ICONS = {
   'arrow-left-right': ArrowLeftRight,
   'git-compare': GitCompareArrows,
   'git-commit': GitCommitHorizontal,
+  'git-graph': GitGraph,
+  upload: Upload,
   undo: Undo2,
   redo: Redo2,
   save: Save,

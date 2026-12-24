@@ -4234,6 +4234,59 @@ video.media-lightbox-media {
   color: var(--on-accent);
 }
 
+.btn.folder-history-btn.active {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.btn.folder-history-btn.active:hover {
+  background: var(--accent-active);
+  border-color: var(--accent-active);
+  color: var(--on-accent);
+}
+
+/* 右侧工具栏纯 icon 按钮 + hover tooltip */
+.folder-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+}
+
+.folder-icon-btn[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: var(--surface-strong);
+  color: var(--heading);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-2px);
+  transition: opacity 0.12s ease, transform 0.12s ease, visibility 0.12s ease;
+  pointer-events: none;
+  z-index: 40;
+}
+
+.folder-icon-btn[data-tooltip]:hover::after,
+.folder-icon-btn[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
 .folder-git-diff-host {
   flex: 1;
   min-height: 0;
@@ -4295,6 +4348,249 @@ video.media-lightbox-media {
   font-family: 'JetBrains Mono', ui-monospace, monospace;
   font-size: 12px;
   line-height: 1.5;
+}
+
+/* ── Git Graph 提交历史 & View Commit ──────────────────────── */
+.git-history-view,
+.git-commit-detail {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.git-history-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--header-bg);
+  flex-shrink: 0;
+}
+
+.git-history-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.git-history-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--heading);
+}
+
+.git-history-count {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.git-history-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.git-history-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 12px 0 4px;
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.git-history-row:hover {
+  background: var(--hover);
+}
+
+.git-graph-svg {
+  flex-shrink: 0;
+  display: block;
+}
+
+.git-history-main {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.git-history-refs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.git-ref-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  line-height: 1.45;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.git-ref-badge.is-head {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.git-ref-badge.is-branch {
+  color: #3fb950;
+  background: rgba(46, 160, 67, 0.14);
+  border-color: rgba(46, 160, 67, 0.35);
+}
+.git-ref-badge.is-remote {
+  color: var(--link);
+  background: color-mix(in srgb, var(--link) 14%, transparent);
+  border-color: color-mix(in srgb, var(--link) 35%, transparent);
+}
+.git-ref-badge.is-tag {
+  color: var(--diff-mod-fg);
+  background: var(--diff-mod-bg);
+  border-color: color-mix(in srgb, var(--diff-mod-fg) 40%, transparent);
+}
+
+:root[data-theme="light"] .git-ref-badge.is-branch {
+  color: #1a7f37;
+  background: rgba(46, 160, 67, 0.12);
+}
+
+.git-history-subject {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--heading);
+}
+
+.git-history-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.git-history-hash,
+.git-commit-hash-btn {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--link);
+}
+
+.git-history-author {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-history-time {
+  min-width: 68px;
+  text-align: right;
+}
+
+.git-history-more {
+  display: flex;
+  justify-content: center;
+  padding: 12px;
+}
+
+.git-commit-detail-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--header-bg);
+  flex-shrink: 0;
+}
+
+.git-commit-detail-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.git-commit-detail-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.git-commit-detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.git-commit-detail-subject {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--heading);
+}
+
+.git-commit-detail-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.git-commit-hash-btn {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--th-bg);
+  cursor: pointer;
+}
+.git-commit-hash-btn:hover {
+  border-color: var(--accent);
+}
+
+.git-commit-body {
+  margin: 2px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--th-bg);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  color: var(--text);
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.git-commit-detail-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 @media (max-width: 900px) {

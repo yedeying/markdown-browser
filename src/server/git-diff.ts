@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { realpathSync, statSync } from 'fs'
 import { basename, relative, resolve } from 'path'
 import type { DiffPatchSection } from '../shared/diff/types.js'
+import type { GitCommitDetail, GitCommitSummary } from '../shared/diff/gitGraph.js'
 
 export interface GitRepoStatus {
   isGit: boolean
@@ -145,6 +146,151 @@ export function commitGitRepoScope(targetDir: string, message: string): GitCommi
   const summary = (commitProc.stdout || '').split('\n')[0]?.trim() || ''
 
   return { ok: true, hash, summary, scopePath }
+}
+
+const COMMIT_HASH_RE = /^[0-9a-f]{4,40}$/i
+
+export interface GitRepoLogResult {
+  isGit: boolean
+  repoName?: string
+  scopePath?: string
+  branch?: string
+  commits: GitCommitSummary[]
+  hasMore: boolean
+}
+
+/**
+ * 获取当前目录及子层级的 Git 提交历史（拓扑序，适合 Graph 渲染）。
+ */
+export function collectGitRepoLog(
+  targetDir: string,
+  options?: { scopeDir?: string; limit?: number; skip?: number },
+): GitRepoLogResult {
+  const st = inspectGitRepoStatus(targetDir)
+  if (!st.isGit || !st.repoRoot) {
+    return { isGit: false, commits: [], hasMore: false }
+  }
+
+  let scopePath = st.scopePath || ''
+  if (options?.scopeDir) {
+    const rel = relative(st.repoRoot, canonicalizeDir(options.scopeDir)).replace(/\\/g, '/')
+    scopePath = rel === '.' ? '' : rel
+    if (scopePath === '..' || scopePath.startsWith('../')) {
+      return { isGit: false, commits: [], hasMore: false }
+    }
+  }
+
+  const limit = Math.min(200, Math.max(1, Math.floor(options?.limit ?? 60)))
+  const skip = Math.max(0, Math.floor(options?.skip ?? 0))
+  const pathspec = scopePath ? ['--', scopePath] : []
+  const format = '%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s'
+
+  const proc = spawnSync(
+    'git',
+    ['log', '--topo-order', '--decorate=short', `--format=${format}`, '-n', String(limit + 1), `--skip=${skip}`, ...pathspec],
+    {
+      cwd: st.repoRoot,
+      encoding: 'utf-8',
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  )
+
+  if (proc.status !== 0 || !proc.stdout) {
+    return {
+      isGit: true,
+      repoName: st.repoName,
+      scopePath,
+      branch: st.branch,
+      commits: [],
+      hasMore: false,
+    }
+  }
+
+  const lines = proc.stdout.split('\n').filter((l) => l.length > 0)
+  const parsed: GitCommitSummary[] = []
+  for (const line of lines) {
+    const parts = line.split('\x1f')
+    if (parts.length < 7) continue
+    const [hash, shortHash, parentsRaw, author, tsRaw, refsRaw, ...subjectParts] = parts
+    parsed.push({
+      hash,
+      shortHash,
+      parents: parentsRaw ? parentsRaw.split(' ').filter(Boolean) : [],
+      author,
+      timestamp: Number(tsRaw) || 0,
+      refs: refsRaw ? refsRaw.split(',').map((r) => r.trim()).filter(Boolean) : [],
+      subject: subjectParts.join('\x1f'),
+    })
+  }
+
+  const hasMore = parsed.length > limit
+  return {
+    isGit: true,
+    repoName: st.repoName,
+    scopePath,
+    branch: st.branch,
+    commits: hasMore ? parsed.slice(0, limit) : parsed,
+    hasMore,
+  }
+}
+
+/**
+ * 获取单个 commit 的元信息与限定目录范围内的 unified diff。
+ */
+export function collectGitCommitDetail(
+  targetDir: string,
+  hash: string,
+  options?: { scopeDir?: string },
+): GitCommitDetail | null {
+  const cleanHash = (hash || '').trim()
+  if (!COMMIT_HASH_RE.test(cleanHash)) return null
+
+  const st = inspectGitRepoStatus(targetDir)
+  if (!st.isGit || !st.repoRoot) return null
+
+  let scopePath = st.scopePath || ''
+  if (options?.scopeDir) {
+    const rel = relative(st.repoRoot, canonicalizeDir(options.scopeDir)).replace(/\\/g, '/')
+    scopePath = rel === '.' ? '' : rel
+    if (scopePath === '..' || scopePath.startsWith('../')) return null
+  }
+  const pathspec = scopePath ? ['--', scopePath] : []
+
+  const metaFmt = '%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b'
+  const metaProc = spawnSync('git', ['show', '--no-patch', `--format=${metaFmt}`, cleanHash], {
+    cwd: st.repoRoot,
+    encoding: 'utf-8',
+    maxBuffer: 4 * 1024 * 1024,
+  })
+  if (metaProc.status !== 0 || !metaProc.stdout) return null
+
+  const parts = metaProc.stdout.replace(/\n+$/, '').split('\x1f')
+  if (parts.length < 8) return null
+  const [fullHash, shortHash, parentsRaw, author, email, tsRaw, refsRaw, subject, ...bodyParts] = parts
+
+  const diffProc = spawnSync(
+    'git',
+    ['diff-tree', '--no-commit-id', '--root', '-r', '-p', '--first-parent', '-M', cleanHash, ...pathspec],
+    {
+      cwd: st.repoRoot,
+      encoding: 'utf-8',
+      maxBuffer: 32 * 1024 * 1024,
+    },
+  )
+
+  return {
+    hash: fullHash,
+    shortHash,
+    parents: parentsRaw ? parentsRaw.split(' ').filter(Boolean) : [],
+    author,
+    email,
+    timestamp: Number(tsRaw) || 0,
+    refs: refsRaw ? refsRaw.split(',').map((r) => r.trim()).filter(Boolean) : [],
+    subject: subject || '',
+    body: bodyParts.join('\x1f'),
+    scopePath,
+    patchContent: diffProc.status === 0 && diffProc.stdout ? diffProc.stdout : '',
+  }
 }
 
 /**

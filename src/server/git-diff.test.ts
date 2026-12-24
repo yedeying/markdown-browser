@@ -3,7 +3,13 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { collectGitRepoDiff, commitGitRepoScope, inspectGitRepoStatus } from './git-diff.js'
+import {
+  collectGitCommitDetail,
+  collectGitRepoDiff,
+  collectGitRepoLog,
+  commitGitRepoScope,
+  inspectGitRepoStatus,
+} from './git-diff.js'
 import { createDirRouter } from './routes/dir.js'
 import { parseUnifiedDiff } from '../shared/diff/unifiedPatch.js'
 
@@ -205,6 +211,32 @@ test('inspectGitRepoStatus and scopeDir limit diff strictly to subdirectory and 
 
     // Direct call on clean dir fails gracefully
     expect(commitGitRepoScope(sub, 'nothing').ok).toBe(false)
+
+    // Git log & commit detail (including scoped filter & invalid hash rejection)
+    const logRes = await router.app.request('/api/git/log?path=my-repo/sub&limit=10')
+    expect(logRes.status).toBe(200)
+    const logBody = await logRes.json() as { isGit: boolean; scopePath: string; commits: Array<{ hash: string; subject: string }>; hasMore: boolean }
+    expect(logBody.isGit).toBe(true)
+    expect(logBody.scopePath).toBe('sub')
+    expect(logBody.commits[0].subject).toBe('feat: scoped commit')
+    expect(logBody.hasMore).toBe(false)
+
+    const badHash = await router.app.request('/api/git/commit?path=my-repo/sub&hash=not-a-hash!')
+    expect(badHash.status).toBe(400)
+
+    const detailRes = await router.app.request(`/api/git/commit?path=my-repo/sub&hash=${logBody.commits[0].hash}`)
+    expect(detailRes.status).toBe(200)
+    const detailBody = await detailRes.json() as { subject: string; patchContent: string; scopePath: string }
+    expect(detailBody.subject).toBe('feat: scoped commit')
+    expect(detailBody.scopePath).toBe('sub')
+    expect(parseUnifiedDiff(detailBody.patchContent).map((f) => f.displayPath).sort()).toEqual([
+      'sub/child.ts',
+      'sub/new-child.md',
+    ])
+
+    // Direct helper check
+    expect(collectGitRepoLog(repo, { limit: 1 }).commits).toHaveLength(1)
+    expect(collectGitCommitDetail(repo, 'invalid!')).toBeNull()
   } finally {
     router.watcher.close()
   }

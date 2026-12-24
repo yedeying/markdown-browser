@@ -21,7 +21,13 @@ import {
   safeGrepSearch,
 } from '../path-safety.js'
 import { decodeTextBuffer, MAX_TEXT_PREVIEW_BYTES } from '../decodeText.js'
-import { collectGitRepoDiff, commitGitRepoScope, inspectGitRepoStatus } from '../git-diff.js'
+import {
+  collectGitCommitDetail,
+  collectGitRepoDiff,
+  collectGitRepoLog,
+  commitGitRepoScope,
+  inspectGitRepoStatus,
+} from '../git-diff.js'
 import { scoreFileMatch } from '../../shared/searchScore.js'
 import {
   transformImage,
@@ -562,6 +568,33 @@ export function createDirRouter(
       patchContent: res.patchContent,
       patchSections: res.sections,
     })
+  })
+
+  // GET /api/git/log?path=&limit=&skip= — 获取该目录及子层级的 Git 提交历史
+  app.get('/api/git/log', (c) => {
+    const resolved = resolveDirQuery(c.req.query('path') || '')
+    if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status)
+    const limit = parseInt(c.req.query('limit') || '60', 10)
+    const skip = parseInt(c.req.query('skip') || '0', 10)
+    const res = collectGitRepoLog(resolved.realTarget, {
+      scopeDir: resolved.realTarget,
+      limit: Number.isFinite(limit) ? limit : 60,
+      skip: Number.isFinite(skip) ? skip : 0,
+    })
+    return c.json(res)
+  })
+
+  // GET /api/git/commit?path=&hash= — 获取单个 commit 详情与 diff
+  app.get('/api/git/commit', (c) => {
+    const hash = (c.req.query('hash') || '').trim()
+    if (!/^[0-9a-f]{4,40}$/i.test(hash)) {
+      return c.json({ error: 'Invalid commit hash' }, 400)
+    }
+    const resolved = resolveDirQuery(c.req.query('path') || '')
+    if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status)
+    const detail = collectGitCommitDetail(resolved.realTarget, hash, { scopeDir: resolved.realTarget })
+    if (!detail) return c.json({ error: 'Commit not found' }, 404)
+    return c.json(detail)
   })
 
   // GET /api/file/:path - 读取文件内容
