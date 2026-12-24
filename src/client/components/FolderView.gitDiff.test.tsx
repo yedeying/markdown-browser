@@ -76,6 +76,34 @@ test('FolderView hides Diff button for non-git folders', async () => {
   expect(container.querySelector('[data-testid="folder-git-diff-btn"]')).toBeNull()
 })
 
+test('FolderView hides both Diff and Commit buttons for clean git folders', async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/api/git/status')) {
+      return new Response(JSON.stringify({
+        isGit: true,
+        repoName: 'repo',
+        scopePath: 'docs',
+        branch: 'main',
+        hasChanges: false,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({}), { status: 200 })
+  }) as unknown as typeof fetch
+
+  await act(async () => render(h(FolderView, {
+    node: sampleFolder,
+    tree: [sampleFolder],
+    onSelect: () => {},
+    currentFilePath: null,
+    theme: 'dark',
+  }), container))
+  await flush()
+
+  expect(Boolean(container.querySelector('[data-testid="folder-git-diff-btn"]'))).toBe(false)
+  expect(Boolean(container.querySelector('[data-testid="folder-git-commit-btn"]'))).toBe(false)
+})
+
 test('FolderView shows highlighted Diff button for git folders and toggles diff view', async () => {
   const samplePatch = [
     'diff --git a/docs/guide.md b/docs/guide.md',
@@ -94,6 +122,7 @@ test('FolderView shows highlighted Diff button for git folders and toggles diff 
         repoName: 'repo',
         scopePath: 'docs',
         branch: 'main',
+        hasChanges: true,
       }), { status: 200 })
     }
     if (url.includes('/api/git/diff')) {
@@ -200,4 +229,6 @@ test('FolderView shows Commit button only when hasChanges=true and commits via m
   // Allow optimistic update and follow-up /api/git/status refresh to settle
   await flush()
   expect(Boolean(container.querySelector('[data-testid="folder-git-commit-btn"]'))).toBe(false)
+  expect(Boolean(container.querySelector('[data-testid="folder-git-diff-btn"]'))).toBe(false)
+  expect(Boolean(container.querySelector('[data-testid="folder-git-diff-view"]'))).toBe(false)
 })

@@ -301,12 +301,16 @@ const FolderView: FunctionalComponent<Props> = ({
         }
         if (ac.signal.aborted) return
         if (data?.isGit) {
+          const hasChanges = Boolean(data.hasChanges)
           setGitInfo({
             repoName: data.repoName,
             scopePath: data.scopePath,
             branch: data.branch,
-            hasChanges: Boolean(data.hasChanges),
+            hasChanges,
           })
+          if (!hasChanges) {
+            setDiffActive(false)
+          }
         } else {
           setGitInfo(null)
           setDiffActive(false)
@@ -352,6 +356,7 @@ const FolderView: FunctionalComponent<Props> = ({
       setCommitModalOpen(false)
       setCommitMsg('')
       setCommitError('')
+      setDiffActive(false)
       setGitInfo((prev) => (prev ? { ...prev, hasChanges: false } : prev))
       showToast(`已提交 ${data.hash || ''}：${trimmed.split('\n')[0]}`, 'success')
       setGitStatusSeq((n) => n + 1)
@@ -1526,7 +1531,7 @@ const FolderView: FunctionalComponent<Props> = ({
               )}
             </>
           )}
-          {gitInfo && !shareMode && (
+          {gitInfo && gitInfo.hasChanges && !shareMode && (
             <>
               <button
                 type="button"
@@ -1538,21 +1543,19 @@ const FolderView: FunctionalComponent<Props> = ({
               >
                 <Icon name="git-compare" size={14} aria-hidden="true" /> Diff
               </button>
-              {gitInfo.hasChanges && (
-                <button
-                  type="button"
-                  class="btn folder-view-btn folder-commit-btn"
-                  data-testid="folder-git-commit-btn"
-                  onClick={() => {
-                    setCommitMsg('')
-                    setCommitError('')
-                    setCommitModalOpen(true)
-                  }}
-                  title={`自动暂存并提交${gitInfo.scopePath ? ` ${gitInfo.scopePath} 及以下` : '当前仓库'}的修改与新增文件`}
-                >
-                  <Icon name="git-commit" size={14} aria-hidden="true" /> Commit
-                </button>
-              )}
+              <button
+                type="button"
+                class="btn folder-view-btn folder-commit-btn"
+                data-testid="folder-git-commit-btn"
+                onClick={() => {
+                  setCommitMsg('')
+                  setCommitError('')
+                  setCommitModalOpen(true)
+                }}
+                title={`自动暂存并提交${gitInfo.scopePath ? ` ${gitInfo.scopePath} 及以下` : '当前仓库'}的修改与新增文件`}
+              >
+                <Icon name="git-commit" size={14} aria-hidden="true" /> Commit
+              </button>
             </>
           )}
           <span style={{ fontSize: '12px', color: 'var(--text-muted)', marginLeft: '4px' }}>
