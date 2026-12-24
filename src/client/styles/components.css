@@ -14,8 +14,8 @@
   white-space: nowrap;
 }
 
-/* 排除实心底按钮：否则会盖成 --th-bg（亮色下浅灰底 + 白字） */
-.btn:hover:not(.btn-primary):not(.btn-danger):not(.success):not(.modal-btn-danger):not(.unsaved) {
+/* 排除实心底按钮和激活态按钮：否则 hover 会把背景盖成 --th-bg（与 --on-accent 冲突） */
+.btn:hover:not(.btn-primary):not(.btn-danger):not(.success):not(.modal-btn-danger):not(.unsaved):not(.active) {
   background: var(--th-bg);
 }
 
@@ -4222,11 +4222,16 @@ video.media-lightbox-media {
   margin-left: auto;
 }
 
-.folder-diff-btn.active {
+.btn.folder-diff-btn.active {
   background: var(--accent);
   color: var(--on-accent);
   border-color: var(--accent);
   font-weight: 600;
+}
+.btn.folder-diff-btn.active:hover {
+  background: var(--accent-active);
+  border-color: var(--accent-active);
+  color: var(--on-accent);
 }
 
 .folder-git-diff-host {
